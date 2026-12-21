@@ -1,16 +1,4 @@
 <!DOCTYPE html>
-<!--
-    Xbox Revolución · CARGADOR DEL LOCAL
-    Se instala UNA sola vez en la computadora de la caja. Cada vez que se abre
-    descarga la versión más reciente del sistema desde Render y guarda una copia
-    en este navegador para seguir funcionando aunque no haya Internet.
-
-    Se abre como archivo (doble clic → file://). Así el navegador sigue
-    permitiendo las órdenes http:// a los relevadores ESP32 y se conservan los
-    respaldos locales que el sistema ya tenía guardados.
-
-    ÚNICO AJUSTE: cambia REMOTE_BASE por la dirección de tu sitio en Render.
--->
 <html lang="es">
 <head>
     <meta charset="UTF-8">
@@ -41,8 +29,7 @@
 
     <script>
     (function () {
-        // ⚠️ Cambia esta dirección por la de tu sitio en Render (termina en /local/).
-        var REMOTE_BASE = "https://TU-SITIO.onrender.com/local/";
+        var REMOTE_BASE = "https://xboxrevolucion.onrender.com/local/";
 
         var CACHE_KEY = "xr_shell_cache_v1";
         var REMOTE_TIMEOUT_MS = 8000;
