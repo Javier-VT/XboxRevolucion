@@ -1,0 +1,17 @@
+# Sitio estático en Render (mismo servicio que ya tienen).
+# Si el sitio se creó desde el dashboard, basta con copiar el buildCommand y
+# los encabezados en Settings → Build & Deploy y Settings → Headers.
+services:
+  - type: web
+    name: xbox-revolucion
+    runtime: static
+    buildCommand: sh scripts/build-manifest.sh
+    staticPublishPath: .
+    headers:
+      # El cargador de la caja (abierto con file://) descarga /local/* con fetch.
+      - path: /local/*
+        name: Access-Control-Allow-Origin
+        value: "*"
+      - path: /*
+        name: Cache-Control
+        value: no-cache

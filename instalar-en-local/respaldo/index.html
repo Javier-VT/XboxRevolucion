@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<!-- Xbox Revolución Control Center · 2.7 · se carga desde Render mediante instalar-en-local/index.html -->
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="theme-color" content="#0b0f0b">
+    <meta name="description" content="Sistema de control y gestión de Xbox Revolución">
+    <title>Xbox Revolución · Control Center</title>
+
+    <link rel="icon" href="logo.png" type="image/png">
+    <link rel="stylesheet" href="style.css">
+
+    <!-- Firebase cargado como en el sistema local original. app.js conserva
+         además su fallback de carga para no depender de una única vía. -->
+    <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-database.js"></script>
+    <script src="app.js" defer></script>
+</head>
+<body>
+    <div id="localBootstrapStatus" style="display:none"></div>
+<div class="app-bg" aria-hidden="true"></div>
+
+    <div id="httpsGuardOverlay" class="single-instance-overlay hidden">
+        <div class="single-instance-card">
+            <div class="single-instance-icon">!</div>
+            <h2>Abre el sistema desde la computadora del local</h2>
+            <p>Esta dirección es la fuente de actualizaciones del sistema del local. Abierta así, el navegador no deja enviar órdenes a los relevadores y todas las consolas aparecerían sin conexión.</p>
+            <div class="single-instance-status">En la caja usa el acceso directo instalado (instalar-en-local/index.html). Para supervisar a distancia usa el panel del propietario.</div>
+        </div>
+    </div>
+
+    <div id="singleInstanceOverlay" class="single-instance-overlay hidden">
+        <div class="single-instance-card">
+            <div class="single-instance-icon">1</div>
+            <h2>Sistema ya abierto</h2>
+            <p>Xbox Revolución solo puede controlar las terminales desde una pestaña a la vez. Cierra la otra pestaña o ventana para evitar dobles órdenes, cortes incorrectos y estados cruzados.</p>
+            <div class="single-instance-status">Esta pestaña está bloqueada y no enviará órdenes a las consolas.</div>
+            <button class="btn btn-primary" type="button" onclick="retrySingleInstanceLock()">Reintentar acceso</button>
+        </div>
+    </div>
+
+    <div id="loginOverlay" class="login-overlay">
+        <section class="login-shell" aria-labelledby="loginTitle">
+            <div class="login-brand">
+                <div class="login-logo-wrap">
+                    <img src="logo.png" alt="Xbox Revolución" class="login-logo">
+                </div>
+                <div>
+                    <p class="eyebrow">CONTROL CENTER</p>
+                    <h1 id="loginTitle">Xbox <span>Revolución</span></h1>
+                    <p class="login-subtitle">Gestión de terminales, tiempos y caja en tiempo real.</p>
+                </div>
+            </div>
+
+            <div id="loginSystemState" class="login-state">
+                <span class="status-dot" id="loginStateDot"></span>
+                <span id="loginStateText">Preparando sistema…</span>
+            </div>
+
+            <div class="login-form">
+                <label for="loginUserSelect">Usuario</label>
+                <select id="loginUserSelect" aria-label="Seleccionar usuario"></select>
+
+                <label for="loginPinInput">PIN de seguridad</label>
+                <input type="password" id="loginPinInput" inputmode="numeric" placeholder="••••" autocomplete="current-password" maxlength="12">
+
+                <button class="btn btn-primary btn-lg" onclick="realizarLogin()">Entrar al sistema</button>
+                <p id="loginError" class="form-error" role="alert">PIN incorrecto.</p>
+            </div>
+
+            <div class="login-footer">
+                <span>Protección local automática</span>
+                <span>•</span>
+                <span>Recuperación ante interrupciones</span>
+            </div>
+        </section>
+    </div>
+
+    <div id="mainApp" class="main-app">
+        <div class="container">
+            <header class="topbar">
+                <div class="brand-container">
+                    <div class="logo-frame">
+                        <img src="logo.png" alt="Xbox Revolución" class="logo-img">
+                    </div>
+                    <div class="brand-copy">
+                        <p class="eyebrow">CONTROL CENTER</p>
+                        <h1>Xbox <span>Revolución</span></h1>
+                        <span class="app-version-label" id="appVersionLabel"></span>
+                    </div>
+                </div>
+
+                <div class="topbar-status">
+                    <div class="sync-chip" id="syncChip" title="Estado de sincronización">
+                        <span class="status-dot" id="systemStatusDot"></span>
+                        <div>
+                            <span id="systemStatusText">Conectando…</span>
+                            <small id="lastSyncText">Sin sincronización</small>
+                        </div>
+                    </div>
+
+                    <div class="clock-block">
+                        <span class="clock-label">Hora local</span>
+                        <span id="liveClock">00:00:00</span>
+                    </div>
+
+                    <div class="user-block">
+                        <span class="user-label">Sesión activa</span>
+                        <span id="currentUserNameDisplay" class="user-name-display">Usuario</span>
+                    </div>
+
+                    <button class="btn btn-ghost btn-compact" onclick="cerrarSesion()">Salir</button>
+                </div>
+            </header>
+
+            <div id="connectionBanner" class="connection-banner hidden" role="status"></div>
+
+            <div id="updateBanner" class="update-banner hidden" role="status">
+                <span id="updateBannerText">Nueva versión disponible.</span>
+                <button class="btn btn-primary btn-compact" type="button" onclick="aplicarActualizacion()">Actualizar ahora</button>
+            </div>
+
+            <nav class="tabs" aria-label="Secciones del sistema">
+                <button class="tab-btn active" id="tabNav-dashboard" onclick="switchTab('dashboard')">
+                    <span class="tab-kicker">01</span> Terminales
+                </button>
+                <button class="tab-btn" id="tabNav-caja" onclick="switchTab('caja')">
+                    <span class="tab-kicker">02</span> Caja / Turno
+                </button>
+                <button class="tab-btn" id="tabNav-admin" onclick="switchTab('admin')" style="display:none;">
+                    <span class="tab-kicker">03</span> Administración
+                </button>
+            </nav>
+
+            <main>
+                <section id="tab-dashboard" class="tab-content active">
+                    <div class="section-heading dashboard-heading">
+                        <div>
+                            <p class="eyebrow">OPERACIÓN EN VIVO</p>
+                            <h2>Terminales</h2>
+                            <p>Control de sesiones, cobro, disponibilidad y mantenimiento.</p>
+                        </div>
+                        <div class="dashboard-live-total">
+                            <span>Total del día</span>
+                            <strong id="dashboardLiveRevenue">$0.00</strong>
+                        </div>
+                    </div>
+
+                    <div class="summary-grid" id="dashboardSummary">
+                        <article class="summary-card">
+                            <span class="summary-label">En uso</span>
+                            <strong id="summaryActive">0</strong>
+                            <small>sesiones activas</small>
+                        </article>
+                        <article class="summary-card">
+                            <span class="summary-label">Disponibles</span>
+                            <strong id="summaryAvailable">0</strong>
+                            <small>listas para renta</small>
+                        </article>
+                        <article class="summary-card">
+                            <span class="summary-label">Mantenimiento</span>
+                            <strong id="summaryUpdating">0</strong>
+                            <small>equipos en proceso</small>
+                        </article>
+                        <article class="summary-card warning-card">
+                            <span class="summary-label">Sin conexión</span>
+                            <strong id="summaryOffline">0</strong>
+                            <small>requieren revisión</small>
+                        </article>
+                    </div>
+
+                    <div class="grid" id="devicesGrid"></div>
+                </section>
+
+                <section id="tab-caja" class="tab-content">
+                    <div class="section-heading">
+                        <div>
+                            <p class="eyebrow">CONTROL DE EFECTIVO</p>
+                            <h2 id="cajaTitle">Corte de caja actual</h2>
+                            <p>Resumen global del turno y trazabilidad de movimientos.</p>
+                        </div>
+                    </div>
+
+                    <div class="metrics-grid">
+                        <article class="metric-card metric-accent">
+                            <p>Efectivo esperado</p>
+                            <h3 id="cajaEfectivoEsperado">$0.00</h3>
+                        </article>
+                        <article class="metric-card metric-warning">
+                            <p>Sobrantes / Ajustes</p>
+                            <h3 id="cajaSobrantes">$0.00</h3>
+                        </article>
+                        <article class="metric-card">
+                            <p>Sesiones del turno</p>
+                            <h3 id="cajaSesionesTurno">0</h3>
+                        </article>
+                    </div>
+
+                    <section class="panel">
+                        <div class="panel-title-row">
+                            <div>
+                                <p class="eyebrow">MOVIMIENTO MANUAL</p>
+                                <h3>Registrar sobrante o ajuste</h3>
+                            </div>
+                        </div>
+                        <div id="caja-form" class="cash-form">
+                            <input type="number" id="sobranteMonto" min="0" step="0.01" placeholder="Monto ($)">
+                            <input type="text" id="sobranteNota" maxlength="120" placeholder="Motivo o nota…">
+                            <button class="btn btn-warning" onclick="registrarSobrante()">Registrar ajuste</button>
+                        </div>
+                    </section>
+
+                    <div class="turn-actions">
+                        <button class="btn btn-danger" onclick="terminarTurno()">Terminar turno y resetear caja</button>
+                    </div>
+
+                    <section class="panel history-panel">
+                        <div class="panel-title-row history-title-row">
+                            <div>
+                                <p class="eyebrow">TRAZABILIDAD</p>
+                                <h3>Historial de movimientos</h3>
+                            </div>
+                            <div id="historyFiltersContainer" class="filter-row">
+                                <select id="filterHistoryRange" onchange="renderHistoryTable()">
+                                    <option value="all">Todo el historial</option>
+                                    <option value="day">Hoy</option>
+                                    <option value="week" selected>Esta semana (lunes a domingo)</option>
+                                    <option value="month">Este mes</option>
+                                    <option value="exact">Fecha exacta…</option>
+                                </select>
+                                <input type="date" id="filterHistoryDate" onchange="renderHistoryTable()" class="date-filter">
+                                <select id="filterHistoryUser" onchange="renderHistoryTable()"></select>
+                            </div>
+                        </div>
+
+                        <div id="historyTotalsGrid" class="metrics-grid compact-metrics">
+                            <article class="metric-card metric-accent">
+                                <p>Ingresos brutos</p>
+                                <h3 id="adminTotalIngresos">$0.00</h3>
+                            </article>
+                            <article class="metric-card metric-warning">
+                                <p>Sobrantes totales</p>
+                                <h3 id="adminTotalSobrantes">$0.00</h3>
+                            </article>
+                        </div>
+
+                        <div class="table-responsive table-scroll">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Fecha</th>
+                                        <th>Terminal</th>
+                                        <th>Usuario</th>
+                                        <th>Horario / Tiempo</th>
+                                        <th>Operación</th>
+                                        <th>Monto</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="historyTableBody"></tbody>
+                            </table>
+                        </div>
+                    </section>
+                </section>
+
+                <section id="tab-admin" class="tab-content">
+                    <div id="adminProtectedContent">
+                        <div class="section-heading">
+                            <div>
+                                <p class="eyebrow">CONFIGURACIÓN</p>
+                                <h2>Administración</h2>
+                                <p>Terminales, precios, personal y herramientas de recuperación.</p>
+                            </div>
+                        </div>
+
+                        <section class="admin-section resilience-section">
+                            <div class="admin-heading-row">
+                                <div>
+                                    <p class="eyebrow">PROTECCIÓN DE DATOS</p>
+                                    <h2>Respaldo y recuperación</h2>
+                                    <p class="section-note">El sistema guarda una copia local automática y conserva cambios pendientes cuando la nube no está disponible.</p>
+                                </div>
+                                <span class="resilience-badge">Anti-fallos activo</span>
+                            </div>
+
+                            <div class="resilience-grid">
+                                <article class="resilience-card">
+                                    <span>Nube</span>
+                                    <strong id="backupCloudState">Comprobando…</strong>
+                                    <small id="backupCloudDetail">Firebase</small>
+                                </article>
+                                <article class="resilience-card">
+                                    <span>Respaldo local</span>
+                                    <strong id="backupLocalState">Pendiente</strong>
+                                    <small id="localBackupText">Sin copia local</small>
+                                </article>
+                                <article class="resilience-card">
+                                    <span>Cola de cambios</span>
+                                    <strong id="backupPendingState">0</strong>
+                                    <small>Cambios por sincronizar</small>
+                                </article>
+                            </div>
+
+                            <div class="backup-actions">
+                                <button class="btn btn-primary" onclick="descargarRespaldo()">Descargar respaldo JSON</button>
+                                <button class="btn btn-secondary" onclick="crearPuntoRestauracion()">Crear punto local</button>
+                                <button class="btn btn-secondary" onclick="forzarSincronizacion()">Forzar sincronización</button>
+                                <button class="btn btn-secondary" onclick="document.getElementById('restoreFileInput').click()">Restaurar archivo</button>
+                                <button class="btn btn-danger-soft" onclick="restaurarUltimoPuntoCritico()">Restaurar último punto crítico</button>
+                                <input type="file" id="restoreFileInput" accept="application/json,.json" hidden onchange="restaurarRespaldoDesdeArchivo(this)">
+                            </div>
+
+                            <div class="system-events">
+                                <div class="events-heading">
+                                    <strong>Eventos recientes del sistema</strong>
+                                    <small>Últimas acciones de protección y recuperación</small>
+                                </div>
+                                <div id="systemEventsList" class="event-list"></div>
+                            </div>
+                        </section>
+
+                        <section class="admin-section">
+                            <div class="admin-heading-row">
+                                <div>
+                                    <p class="eyebrow">INVENTARIO</p>
+                                    <h2>Gestión de terminales</h2>
+                                    <p class="section-note">Administra equipos principales y monitores vinculados.</p>
+                                </div>
+                            </div>
+                            <input type="hidden" id="editDevId">
+                            <div class="form-row device-form-row">
+                                <input type="text" id="devName" maxlength="60" placeholder="Nombre (Ej. Xbox 11)">
+                                <input type="text" id="devIP" maxlength="64" placeholder="IP principal">
+                                <input type="text" id="devMonitorIP" maxlength="64" placeholder="IP monitor (opcional)">
+                                <select id="devType">
+                                    <option value="Xbox">Xbox</option>
+                                    <option value="PC">PC</option>
+                                </select>
+                                <button class="btn btn-primary" id="btnSaveDev" onclick="guardarDispositivo()">Agregar terminal</button>
+                                <button class="btn btn-ghost" id="btnCancelDev" onclick="cancelarEdicionDev()" style="display:none;">Cancelar</button>
+                            </div>
+                            <div class="table-responsive table-scroll admin-table-scroll">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Terminal</th>
+                                            <th>Tipo</th>
+                                            <th>Red</th>
+                                            <th>Acciones</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="adminDevicesTableBody"></tbody>
+                                </table>
+                            </div>
+                        </section>
+
+                        <section class="admin-section">
+                            <div class="admin-heading-row">
+                                <div>
+                                    <p class="eyebrow">TARIFAS</p>
+                                    <h2>Configuración de precios</h2>
+                                    <p class="section-note">Base para un control y cargos adicionales por hora según mandos extra.</p>
+                                </div>
+                            </div>
+
+                            <div class="price-grid">
+                                <label class="field-card">
+                                    <span>15 min</span>
+                                    <div class="money-input"><span>$</span><input type="number" id="cfg-p15" min="0" step="0.5"></div>
+                                </label>
+                                <label class="field-card">
+                                    <span>30 min</span>
+                                    <div class="money-input"><span>$</span><input type="number" id="cfg-p30" min="0" step="0.5"></div>
+                                </label>
+                                <label class="field-card">
+                                    <span>45 min</span>
+                                    <div class="money-input"><span>$</span><input type="number" id="cfg-p45" min="0" step="0.5"></div>
+                                </label>
+                                <label class="field-card">
+                                    <span>60 min</span>
+                                    <div class="money-input"><span>$</span><input type="number" id="cfg-p60" min="0" step="0.5"></div>
+                                </label>
+                                <label class="field-card field-warning">
+                                    <span>+1 control</span>
+                                    <div class="money-input"><span>$</span><input type="number" id="cfg-ext1" min="0" step="0.5"></div>
+                                </label>
+                                <label class="field-card field-warning">
+                                    <span>+2 controles</span>
+                                    <div class="money-input"><span>$</span><input type="number" id="cfg-ext2" min="0" step="0.5"></div>
+                                </label>
+                                <label class="field-card field-warning">
+                                    <span>+3 controles</span>
+                                    <div class="money-input"><span>$</span><input type="number" id="cfg-ext3" min="0" step="0.5"></div>
+                                </label>
+                            </div>
+                            <div class="admin-save-row">
+                                <button class="btn btn-primary" onclick="guardarPrecios()">Guardar precios</button>
+                            </div>
+                        </section>
+
+                        <section class="admin-section">
+                            <div class="admin-heading-row">
+                                <div>
+                                    <p class="eyebrow">PERSONAL</p>
+                                    <h2>Gestión de usuarios</h2>
+                                    <p class="section-note">Crea, modifica o da de baja cajeros y asigna su PIN.</p>
+                                </div>
+                            </div>
+                            <input type="hidden" id="editEmpId">
+                            <div class="form-row employee-form-row">
+                                <input type="text" id="empName" maxlength="80" placeholder="Nombre completo">
+                                <input type="password" id="empPin" inputmode="numeric" maxlength="12" placeholder="PIN">
+                                <button class="btn btn-primary" id="btnSaveEmp" onclick="guardarEmpleado()">Agregar empleado</button>
+                                <button class="btn btn-ghost" id="btnCancelEmp" onclick="cancelarEdicionEmp()" style="display:none;">Cancelar</button>
+                            </div>
+                            <div class="table-responsive table-scroll employee-table-scroll">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Nombre / Rol</th>
+                                            <th>PIN</th>
+                                            <th>Acciones</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="adminEmployeesTableBody"></tbody>
+                                </table>
+                            </div>
+                        </section>
+                    </div>
+                </section>
+            </main>
+        </div>
+    </div>
+
+    <div id="transferModalOverlay" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="transferModalTitle">
+        <div class="modal-card">
+            <div class="modal-head">
+                <p class="eyebrow">TRANSFERENCIA</p>
+                <h3 id="transferModalTitle">Mover sesión</h3>
+                <p id="transferSourceLabel" class="modal-highlight">Moviendo: Xbox 01</p>
+            </div>
+            <input type="hidden" id="transferSourceId">
+            <label class="modal-label" for="transferTargetSelect">Equipo destino disponible</label>
+            <select id="transferTargetSelect"></select>
+            <div class="modal-actions">
+                <button class="btn btn-primary" onclick="confirmarTransferencia()">Confirmar cambio</button>
+                <button class="btn btn-ghost" onclick="cerrarModalTransferencia()">Cancelar</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="addTimeModalOverlay" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="addTimeModalTitle">
+        <div class="modal-card">
+            <div class="modal-head">
+                <p class="eyebrow">TIEMPO ADICIONAL</p>
+                <h3 id="addTimeModalTitle">Agregar tiempo</h3>
+                <p id="addTimeDeviceLabel" class="modal-highlight">Terminal</p>
+            </div>
+            <input type="hidden" id="addTimeDeviceId">
+            <label class="modal-label" for="addTimeMinutes">Minutos a agregar</label>
+            <input type="number" id="addTimeMinutes" min="1" max="480" step="1" value="30">
+            <div class="quick-add-row">
+                <button class="btn btn-secondary btn-compact" type="button" onclick="seleccionarMinutosExtra(15)">15</button>
+                <button class="btn btn-secondary btn-compact" type="button" onclick="seleccionarMinutosExtra(30)">30</button>
+                <button class="btn btn-secondary btn-compact" type="button" onclick="seleccionarMinutosExtra(45)">45</button>
+                <button class="btn btn-secondary btn-compact" type="button" onclick="seleccionarMinutosExtra(60)">60</button>
+            </div>
+            <div class="modal-actions">
+                <button class="btn btn-primary" onclick="confirmarAgregarTiempo()">Agregar tiempo</button>
+                <button class="btn btn-ghost" onclick="cerrarModalAgregarTiempo()">Cancelar</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="recoveryModalOverlay" class="modal-overlay recovery-overlay" role="dialog" aria-modal="true" aria-labelledby="recoveryTitle">
+        <div class="modal-card recovery-card">
+            <div class="recovery-icon">!</div>
+            <div class="modal-head">
+                <p class="eyebrow">RECUPERACIÓN DE SESIONES</p>
+                <h3 id="recoveryTitle">Se detectó una interrupción</h3>
+                <p id="recoveryMessage" class="modal-copy">El sistema estuvo sin actividad mientras había sesiones abiertas.</p>
+            </div>
+            <div class="recovery-detail" id="recoveryDetail"></div>
+            <div class="modal-actions stacked-mobile">
+                <button class="btn btn-primary" onclick="aplicarPausaRecuperacion()">Descontar tiempo de la interrupción</button>
+                <button class="btn btn-secondary" onclick="conservarTiempoRecuperacion()">Mantener tiempos tal como están</button>
+            </div>
+            <p class="modal-footnote">No se modifica ningún cobro hasta que elijas una opción.</p>
+        </div>
+    </div>
+
+    <div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

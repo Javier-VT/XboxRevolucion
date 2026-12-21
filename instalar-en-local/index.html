@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<!--
+    Xbox Revolución · CARGADOR DEL LOCAL
+    Se instala UNA sola vez en la computadora de la caja. Cada vez que se abre
+    descarga la versión más reciente del sistema desde Render y guarda una copia
+    en este navegador para seguir funcionando aunque no haya Internet.
+
+    Se abre como archivo (doble clic → file://). Así el navegador sigue
+    permitiendo las órdenes http:// a los relevadores ESP32 y se conservan los
+    respaldos locales que el sistema ya tenía guardados.
+
+    ÚNICO AJUSTE: cambia REMOTE_BASE por la dirección de tu sitio en Render.
+-->
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#0b0f0b">
+    <title>Xbox Revolución · Control Center</title>
+    <link rel="icon" href="logo.png" type="image/png">
+    <style>
+        html, body { margin: 0; height: 100%; background: #080b09; color: #f2f7f3; font-family: Inter, "Segoe UI", system-ui, sans-serif; }
+        #xr-loader { min-height: 100%; display: grid; place-items: center; text-align: center; padding: 24px; box-sizing: border-box; }
+        #xr-loader img { width: 64px; height: 64px; border-radius: 16px; }
+        #xr-loader p { color: #7f8d82; font-size: 14px; max-width: 460px; }
+        #xr-loader .bar { width: 160px; height: 4px; margin: 16px auto 0; border-radius: 4px; background: rgba(255,255,255,.08); overflow: hidden; }
+        #xr-loader .bar span { display: block; width: 40%; height: 100%; background: #21c55d; animation: xr-slide 1s ease-in-out infinite alternate; }
+        #xr-loader a { display: inline-block; margin-top: 14px; padding: 10px 16px; border-radius: 10px; background: #21c55d; color: #04130a; font-weight: 700; text-decoration: none; }
+        @keyframes xr-slide { from { transform: translateX(-20%); } to { transform: translateX(170%); } }
+    </style>
+</head>
+<body>
+    <div id="xr-loader">
+        <div>
+            <img src="logo.png" alt="">
+            <h2 id="xr-title">Cargando Xbox Revolución…</h2>
+            <p id="xr-detail">Buscando la versión más reciente.</p>
+            <div class="bar"><span></span></div>
+        </div>
+    </div>
+
+    <script>
+    (function () {
+        // ⚠️ Cambia esta dirección por la de tu sitio en Render (termina en /local/).
+        var REMOTE_BASE = "https://TU-SITIO.onrender.com/local/";
+
+        var CACHE_KEY = "xr_shell_cache_v1";
+        var REMOTE_TIMEOUT_MS = 8000;
+
+        function setStatus(title, detail) {
+            var t = document.getElementById("xr-title");
+            var d = document.getElementById("xr-detail");
+            if (t) t.textContent = title;
+            if (d) d.textContent = detail;
+        }
+
+        function fetchText(url) {
+            var ctrl = new AbortController();
+            var timer = setTimeout(function () { ctrl.abort(); }, REMOTE_TIMEOUT_MS);
+            return fetch(url, { cache: "no-store", signal: ctrl.signal }).then(function (res) {
+                clearTimeout(timer);
+                if (!res.ok) throw new Error("HTTP " + res.status + " en " + url);
+                return res.text();
+            }, function (err) { clearTimeout(timer); throw err; });
+        }
+
+        function readCache() {
+            try {
+                var raw = localStorage.getItem(CACHE_KEY);
+                var parsed = raw ? JSON.parse(raw) : null;
+                return parsed && parsed.js && parsed.html ? parsed : null;
+            } catch (_) { return null; }
+        }
+
+        function writeCache(bundle) {
+            try { localStorage.setItem(CACHE_KEY, JSON.stringify(bundle)); } catch (_) { /* sin espacio: se usa la versión en línea */ }
+        }
+
+        function looksValid(bundle) {
+            return bundle.js.indexOf("function bootstrap") !== -1
+                && bundle.html.indexOf('id="devicesGrid"') !== -1
+                && bundle.css.length > 1000;
+        }
+
+        function loadRemote() {
+            var stamp = "?t=" + Date.now();
+            return fetchText(REMOTE_BASE + "manifest.json" + stamp).then(function (manifestText) {
+                var manifest = JSON.parse(manifestText);
+                return Promise.all([
+                    fetchText(REMOTE_BASE + "index.html" + stamp),
+                    fetchText(REMOTE_BASE + "style.css" + stamp),
+                    fetchText(REMOTE_BASE + "app.js" + stamp)
+                ]).then(function (parts) {
+                    return { version: String(manifest.version || "?"), html: parts[0], css: parts[1], js: parts[2], savedAt: Date.now() };
+                });
+            });
+        }
+
+        function apply(bundle, source) {
+            var doc = new DOMParser().parseFromString(bundle.html, "text/html");
+            var style = document.createElement("style");
+            style.id = "xr-app-style";
+            style.textContent = bundle.css;
+            document.head.appendChild(style);
+            document.body.innerHTML = doc.body.innerHTML;
+
+            window.XR_SHELL = { version: bundle.version, source: source, base: REMOTE_BASE, savedAt: bundle.savedAt };
+
+            var script = document.createElement("script");
+            script.textContent = bundle.js + "\n//# sourceURL=xbox-revolucion-app.js";
+            document.body.appendChild(script);
+        }
+
+        var cached = readCache();
+
+        if (REMOTE_BASE.indexOf("TU-SITIO") !== -1) {
+            setStatus("Falta configurar el cargador", "Edita este archivo y escribe la dirección de Render en REMOTE_BASE.");
+            if (cached) apply(cached, "cache");
+            return;
+        }
+
+        loadRemote().then(function (bundle) {
+            if (!looksValid(bundle)) throw new Error("La descarga llegó incompleta.");
+            writeCache(bundle);
+            apply(bundle, "remote");
+        }).catch(function (error) {
+            console.warn("No se pudo descargar la versión en línea:", error);
+            if (cached) {
+                apply(cached, "cache");
+                return;
+            }
+            setStatus("No se pudo cargar el sistema",
+                "No hay Internet y todavía no hay una copia guardada en este equipo. Abre la copia de respaldo incluida en esta carpeta.");
+            var box = document.querySelector("#xr-loader > div");
+            var bar = document.querySelector("#xr-loader .bar");
+            if (bar) bar.remove();
+            if (box) {
+                var link = document.createElement("a");
+                link.href = "respaldo/index.html";
+                link.textContent = "Abrir copia de respaldo";
+                box.appendChild(link);
+            }
+        });
+    })();
+    </script>
+</body>
+</html>

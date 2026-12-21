@@ -129,11 +129,16 @@
                         </div>
                     </div>
 
+                    <div class="local-link" id="localLink" role="status">
+                        <span class="status-dot"></span>
+                        <div><strong>Comprobando el local…</strong><small>Esperando señal del sistema de la caja</small></div>
+                    </div>
+
                     <div class="summary-grid" id="dashboardSummary">
                         <article class="summary-card">
                             <span class="summary-label">En uso</span>
                             <strong id="summaryActive">0</strong>
-                            <small>sesiones activas</small>
+                            <small id="summaryActiveNote">sesiones activas</small>
                         </article>
                         <article class="summary-card">
                             <span class="summary-label">Disponibles</span>
@@ -151,6 +156,8 @@
                             <small>requieren revisión</small>
                         </article>
                     </div>
+
+                    <div class="filter-chips" id="filterChips" role="group" aria-label="Filtrar terminales"></div>
 
                     <div class="grid" id="devicesGrid"></div>
                 </section>

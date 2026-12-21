@@ -1,6 +1,6 @@
 // ===================================================================
 // Xbox Revolución · Control Center Cloud
-// Edición para GitHub Pages / supervisión remota
+// Panel del propietario · hospedado en Render
 // Mantiene el modelo Firebase actual sin ejecutar controles físicos locales.
 // ===================================================================
 
@@ -14,7 +14,9 @@ const firebaseConfig = {
     appId: "1:681073353068:web:4b0b0af8bbf0d2e667d349"
 };
 
-const APP_VERSION = "github-2.6.0-state-safe";
+const APP_VERSION = "web-2.7.0";
+const PRESENCE_PATH = "xbox_rev_presence/local"; // lo publica el sistema del local; nodo aparte
+const LOCAL_STALE_MS = 75 * 1000;    // sin latido en este lapso = el local dejó de reportar
 const DB_PATH = "xbox_rev_db";
 const CLAVE_ADMIN = "1980";
 const LOCAL_BACKUP_KEY = "xbox_rev_cloud_snapshot_v3";
@@ -34,6 +36,11 @@ let lastLocalBackupAt = null;
 let saveInProgress = false;
 let estadosPreviosDispositivos = {};
 let lastRemoteDevices = [];
+let webServerOffsetMs = 0;           // reloj de este teléfono vs servidor de Firebase
+let localPresence = null;            // último reporte del sistema del local
+let presenceLoaded = false;
+let lastLinkState = null;
+let deviceFilter = "all";
 
 let db = createDefaultDB();
 
@@ -275,6 +282,21 @@ function initFirebase() {
             renderSystemHealth();
         });
 
+        database.ref(".info/serverTimeOffset").on("value", snapshot => {
+            webServerOffsetMs = Number(snapshot.val()) || 0;
+        });
+
+        database.ref(PRESENCE_PATH).on("value", snapshot => {
+            localPresence = snapshot.val() || null;
+            presenceLoaded = true;
+            if (currentRole) render();
+        }, error => {
+            console.warn("Presencia del local no disponible:", error);
+            presenceLoaded = true;
+            localPresence = null;
+            if (currentRole) render();
+        });
+
         database.ref(DB_PATH).on("value", snapshot => {
             const data = snapshot.val();
             cloudReady = true;
@@ -491,15 +513,10 @@ async function saveDB(reason = "update", options = {}) {
             }
 
             default:
-                // El panel GitHub es supervisor: nunca publica el array devices por
-                // una operación genérica. Esto evita cambiar sesiones activas.
-                await database.ref(DB_PATH).update({
-                    employees: clean.employees || [],
-                    history: clean.history || [],
-                    currentShift: clean.currentShift || {},
-                    settings: clean.settings || {}
-                });
-                break;
+                // Antes este caso reemplazaba history/currentShift completos con la
+                // copia del teléfono (podía borrar cobros hechos en el local mientras
+                // tanto). Ninguna pantalla lo usa: ahora se rechaza explícitamente.
+                throw new Error(`Operación de guardado no soportada: ${reason}`);
         }
 
         saveLocalBackup();
@@ -690,11 +707,64 @@ function poblarFiltroCajerosAdmin() {
     if ([...userFilter.options].some(o => o.value === currentSelected)) userFilter.value = currentSelected;
 }
 
+// ===================================================================
+// RELOJ Y ESTADO DEL LOCAL
+// Las marcas de tiempo de las sesiones las pone la PC del local con SU reloj.
+// Se comparan contra la hora del servidor de Firebase (no la del teléfono)
+// corrigiendo el desfase que el local reporta. Si el local deja de reportar,
+// los contadores se congelan en su última señal en vez de seguir corriendo.
+// ===================================================================
+function serverNow() {
+    return Date.now() + webServerOffsetMs;
+}
+
+function getLocalLink() {
+    if (!presenceLoaded) return { state: "loading" };
+    const p = localPresence;
+    if (!p || !Number(p.lastSeen)) return { state: "unknown" };
+    const lastSeen = Number(p.lastSeen);
+    const age = Math.max(0, serverNow() - lastSeen);
+    if (p.online === false) return { state: "closed", since: Number(p.closedAt) || lastSeen, lastSeen, presence: p };
+    if (age > LOCAL_STALE_MS) return { state: "stale", since: lastSeen, lastSeen, presence: p };
+    return { state: "online", lastSeen, age, presence: p };
+}
+
+function localClockOffset() {
+    return Number(localPresence?.clockOffsetMs) || 0;
+}
+
+// "Ahora" expresado en el reloj de la PC del local.
+function deviceNow() {
+    const link = getLocalLink();
+    let nowServer = serverNow();
+    if ((link.state === "closed" || link.state === "stale") && link.since) nowServer = Math.min(nowServer, link.since);
+    return nowServer - localClockOffset();
+}
+
+// Convierte una marca del reloj del local a la hora de este teléfono, para mostrarla.
+function toViewerTime(ts) {
+    if (!ts) return ts;
+    return Number(ts) + localClockOffset() - webServerOffsetMs;
+}
+
+function isLocalSilent() {
+    const st = getLocalLink().state;
+    return st === "closed" || st === "stale";
+}
+
+function timeAgoText(serverTs) {
+    const mins = Math.max(0, Math.round((serverNow() - serverTs) / 60000));
+    if (mins < 1) return "hace un momento";
+    if (mins < 60) return `hace ${mins} min`;
+    const h = Math.floor(mins / 60);
+    return `hace ${h} h ${mins % 60} min`;
+}
+
 // Tiempo real transcurrido (sin tope), para tolerancia y estado "tiempo cumplido".
 function getRawElapsedMs(dev) {
     if (!dev.running || !dev.start) return 0;
 
-    let currentEnd = Date.now();
+    let currentEnd = deviceNow();
     if (dev.forcedOff && dev.forcedOffAt) currentEnd = Number(dev.forcedOffAt);
     else if (dev.isOffline && dev.offlineSince) currentEnd = Number(dev.offlineSince);
 
@@ -795,65 +865,216 @@ function getRequestedTimeLabel(dev) {
     return limit >= 60 ? `${(limit / 60).toFixed(1).replace(".0", "")} h solicitada${limit > 60 ? "s" : ""}` : `${limit} min solicitados`;
 }
 
-function getDeviceStatus(dev) {
-    if (dev.isOffline) return { text: "Sin conexión", cls: "offline" };
-    if (getOperationalState(dev) === "session" && dev.limit && (getRawElapsedMs(dev) / 60000) >= Number(dev.limit)) return { text: "Tiempo cumplido", cls: "time-up" };
-    if (getOperationalState(dev) === "session") return { text: "En uso", cls: "active" };
-    if (getOperationalState(dev) === "maintenance") return { text: "Mantenimiento", cls: "updating" };
-    return { text: "Disponible", cls: "" };
+const QUICK_FILTERS = [
+    { id: "all", label: "Todas" },
+    { id: "session", label: "En uso" },
+    { id: "attention", label: "Atención" },
+    { id: "available", label: "Libres" }
+];
+
+function clockText(ms) {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const sec = total % 60;
+    const pad = n => String(n).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
 }
 
-function getDeviceTimerState(dev) {
-    let tStr = "00:00:00";
-    let cStr = "$0.00";
+function hourText(localTs) {
+    if (!localTs) return "—";
+    return new Date(toViewerTime(localTs)).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
 
-    if (getOperationalState(dev) === "session") {
-        const diff = getElapsedMs(dev);
-        const mins = diff / 60000;
-        tStr = `${Math.floor(mins / 60).toString().padStart(2, "0")}:${Math.floor(mins % 60).toString().padStart(2, "0")}:${Math.floor((diff / 1000) % 60).toString().padStart(2, "0")}`;
-        cStr = formatMoney(getSessionEstimate(dev));
+function serverHourText(serverTs) {
+    if (!serverTs) return "—";
+    return new Date(Number(serverTs) - webServerOffsetMs).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
 
-        if (dev.isOffline) tStr = `PAUSADO · ${tStr}`;
+// Misma lógica de vista que el sistema del local, con el reloj corregido.
+function getSessionView(dev) {
+    const state = getOperationalState(dev);
+    const view = { label: "", main: "", sub: "", progress: null, phase: "idle" };
 
-        if (dev.limit && getSessionMode(dev) === "limited" && mins >= Number(dev.limit)) {
-            const limit = Number(dev.limit);
-            const remaining = Math.max(0, (limit + LIMIT_TOLERANCE_MINUTES) - (getRawElapsedMs(dev) / 60000));
-            if (remaining <= 0 || dev.forcedOff) tStr = "TIEMPO AGOTADO";
-            else if (!dev.isOffline) tStr = `TOLERANCIA · ${Math.floor(remaining)}m ${Math.floor((remaining * 60) % 60).toString().padStart(2, "0")}s`;
-        }
-    } else if (getOperationalState(dev) === "maintenance") {
-        const remaining = Number(dev.updateLimitMins || 0) - ((Date.now() - Number(dev.updateStart || Date.now())) / 60000);
-        if (remaining <= 0) {
-            tStr = "LISTO PARA REVISAR";
-            cStr = "Mantenimiento";
+    if (state === "session") {
+        const raw = getRawElapsedMs(dev);
+        const mode = getSessionMode(dev);
+        const paused = Math.max(0, Number(dev.pausedTime) || 0);
+        const started = `Inició ${hourText(dev.start)}`;
+
+        if (mode === "limited" && dev.limit) {
+            const limitMs = Number(dev.limit) * 60000;
+            const tolMs = LIMIT_TOLERANCE_MINUTES * 60000;
+            const endAt = Number(dev.start) + paused + limitMs;
+            if (raw < limitMs && !dev.forcedOff) {
+                Object.assign(view, {
+                    label: "Tiempo restante",
+                    main: clockText(limitMs - raw),
+                    sub: `Jugado ${clockText(raw)} · termina ${hourText(endAt)}`,
+                    progress: raw / limitMs,
+                    phase: (limitMs - raw) <= 5 * 60000 ? "warn" : "ok"
+                });
+            } else if (raw < limitMs + tolMs && !dev.forcedOff) {
+                Object.assign(view, {
+                    label: "Tolerancia",
+                    main: clockText(limitMs + tolMs - raw),
+                    sub: `Tiempo cumplido · se apaga ${hourText(endAt + tolMs)}`,
+                    progress: 1,
+                    phase: "tolerance"
+                });
+            } else {
+                Object.assign(view, {
+                    label: "Tiempo agotado",
+                    main: clockText(limitMs),
+                    sub: "El local la cobra y libera automáticamente",
+                    progress: 1,
+                    phase: "over"
+                });
+            }
+        } else if (mode === "promo") {
+            Object.assign(view, {
+                label: "Tiempo jugado",
+                main: clockText(raw),
+                sub: dev.forcedOff ? "Corte de las 8:00 PM aplicado" : `${started} · promo hasta 8:00 PM`,
+                phase: dev.forcedOff ? "over" : "ok"
+            });
         } else {
-            tStr = `${Math.floor(remaining).toString().padStart(2, "0")}:${Math.floor((remaining * 60) % 60).toString().padStart(2, "0")}`;
-            cStr = dev.updateMode === "main" ? "Actualizando" : "Verificando";
+            Object.assign(view, { label: "Tiempo jugado", main: clockText(raw), sub: `${started} · tiempo libre`, phase: "ok" });
         }
+        if (dev.isOffline) {
+            view.phase = "paused";
+            view.sub = "En pausa: la terminal no responde";
+        }
+        if (isLocalSilent()) {
+            const link = getLocalLink();
+            view.phase = "stale";
+            view.label = "Jugado hasta el cierre";
+            view.main = clockText(getElapsedMs(dev));
+            view.progress = null;
+            view.sub = `Quedó abierta al cerrar el local (${serverHourText(link.since)}) · sin cobrar`;
+        }
+        return view;
     }
 
-    return { tStr, cStr };
+    if (state === "maintenance") {
+        if (isLocalSilent()) {
+            return { label: "Mantenimiento", main: "Revisar", sub: "Quedó en mantenimiento al cerrar el local", progress: null, phase: "stale" };
+        }
+        const remaining = Number(dev.updateLimitMins) * 60000 - (deviceNow() - Number(dev.updateStart || deviceNow()));
+        if (dev.updateMode === "idle_wait" || remaining <= 0) {
+            return { label: "Mantenimiento", main: "Revisar", sub: "Consola apagada · pendiente de verificar", progress: null, phase: "maint" };
+        }
+        const total = Number(dev.updateLimitMins) * 60000 || 1;
+        return { label: dev.updateMode === "main" ? "Actualizando" : "Verificando", main: clockText(remaining), sub: "Encendida para descargar actualizaciones", progress: 1 - remaining / total, phase: "maint" };
+    }
+
+    return { label: "Disponible", main: "Lista", sub: dev.isOffline ? "El relevador no responde" : "Apagada y lista para rentar", progress: null, phase: "idle" };
+}
+
+function getDeviceStatus(dev) {
+    const state = getOperationalState(dev);
+    if (state === "session") {
+        const phase = getSessionView(dev).phase;
+        if (phase === "stale") return { text: "Sin confirmar", cls: "stale" };
+        if (phase === "paused") return { text: "En pausa", cls: "offline" };
+        if (phase === "over") return { text: "Tiempo agotado", cls: "time-up" };
+        if (phase === "tolerance") return { text: "Tolerancia", cls: "time-up" };
+        if (phase === "warn") return { text: "Por terminar", cls: "warn" };
+        return { text: "En uso", cls: "active" };
+    }
+    if (dev.isOffline) return { text: "Sin conexión", cls: "offline" };
+    if (state === "maintenance") return { text: dev.updateMode === "idle_wait" ? "Por revisar" : "Mantenimiento", cls: "updating" };
+    return { text: "Disponible", cls: "available" };
+}
+
+function needsAttention(dev) {
+    const phase = getSessionView(dev).phase;
+    return dev.isOffline || ["warn", "tolerance", "over", "stale", "paused"].includes(phase)
+        || (getOperationalState(dev) === "maintenance" && dev.updateMode === "idle_wait");
+}
+
+function matchesFilter(dev) {
+    if (deviceFilter === "session") return getOperationalState(dev) === "session";
+    if (deviceFilter === "available") return getOperationalState(dev) === "available" && !dev.isOffline;
+    if (deviceFilter === "attention") return needsAttention(dev);
+    return true;
+}
+
+function setDeviceFilter(id) {
+    deviceFilter = id;
+    render();
+}
+
+function renderLocalLink() {
+    const el = document.getElementById("localLink");
+    if (!el) return;
+    const link = getLocalLink();
+    const open = db.devices.filter(d => getOperationalState(d) === "session").length;
+    let cls = "";
+    let title = "Comprobando el local…";
+    let detail = "Esperando señal del sistema de la caja";
+
+    if (link.state === "online") {
+        cls = "online";
+        title = "Local en línea";
+        detail = `Última señal ${timeAgoText(link.lastSeen)}${link.presence?.user ? ` · atiende ${link.presence.user}` : ""}. Los tiempos se actualizan en vivo.`;
+    } else if (link.state === "closed" || link.state === "stale") {
+        cls = link.state;
+        title = link.state === "closed" ? `Local cerrado desde las ${serverHourText(link.since)}` : `El local dejó de reportar a las ${serverHourText(link.since)}`;
+        detail = open
+            ? `${open} renta${open === 1 ? "" : "s"} quedaron abiertas sin cobrar. Se muestran congeladas a esa hora; nadie las está cortando.`
+            : `${timeAgoText(link.since)}. No hay rentas abiertas.`;
+        if (link.state === "stale") detail += " Puede ser un apagón o falla de Internet en el local.";
+    } else if (link.state === "unknown") {
+        title = "El local aún no reporta su estado";
+        detail = "Actualiza el sistema de la caja a la versión 2.7 para ver si está abierto o cerrado.";
+    }
+
+    el.className = `local-link ${cls}`;
+    const dot = cls === "online" ? "online" : (cls ? "offline" : "");
+    el.innerHTML = `<span class="status-dot ${dot}"></span><div><strong>${escapeHTML(title)}</strong><small>${escapeHTML(detail)}</small></div>`;
+}
+
+function renderFilterChips() {
+    const el = document.getElementById("filterChips");
+    if (!el) return;
+    const count = id => db.devices.filter(d => { const prev = deviceFilter; deviceFilter = id; const ok = matchesFilter(d); deviceFilter = prev; return ok; }).length;
+    el.innerHTML = QUICK_FILTERS.map(f => `<button type="button" class="filter-chip ${deviceFilter === f.id ? "selected" : ""}" onclick="setDeviceFilter('${f.id}')">${f.label}<b>${count(f.id)}</b></button>`).join("");
 }
 
 function renderDashboardSummary() {
-    const active = db.devices.filter(d => d.running).length;
+    const silent = isLocalSilent();
+    const sessions = db.devices.filter(d => getOperationalState(d) === "session");
+    const confirmed = silent ? 0 : sessions.length;
     const offline = db.devices.filter(d => d.isOffline).length;
-    const updating = db.devices.filter(d => d.isUpdating).length;
-    const available = db.devices.filter(d => !d.running && !d.isUpdating && !d.isOffline).length;
-    const dayRevenue = getDayRevenue();
+    const updating = db.devices.filter(d => getOperationalState(d) === "maintenance").length;
+    const available = db.devices.filter(d => getOperationalState(d) === "available" && !d.isOffline).length;
 
-    const map = {
-        summaryActive: active,
-        summaryAvailable: available,
-        summaryUpdating: updating,
-        summaryOffline: offline
-    };
-    Object.entries(map).forEach(([id, value]) => {
-        const el = document.getElementById(id);
-        if (el) el.textContent = String(value);
-    });
+    const setText = (id, value) => { const el = document.getElementById(id); if (el) el.textContent = String(value); };
+    setText("summaryActive", confirmed);
+    setText("summaryActiveNote", silent && sessions.length ? `${sessions.length} sin confirmar` : "sesiones activas");
+    setText("summaryAvailable", available);
+    setText("summaryUpdating", updating);
+    setText("summaryOffline", offline);
     const revenue = document.getElementById("dashboardLiveRevenue");
-    if (revenue) revenue.textContent = formatMoney(dayRevenue);
+    if (revenue) revenue.textContent = formatMoney(getDayRevenue());
+}
+
+function paintLiveCard(dev) {
+    const id = dev.id;
+    const view = getSessionView(dev);
+    const set = (key, value) => {
+        const el = document.getElementById(`${key}-${id}`);
+        if (el && el.textContent !== value) el.textContent = value;
+    };
+    set("timer", view.main);
+    set("tlabel", view.label);
+    set("tsub", view.sub);
+    if (getOperationalState(dev) === "session") set("cost", formatMoney(getSessionEstimate(dev)));
+    const bar = document.getElementById(`bar-${id}`);
+    if (bar && view.progress != null) bar.style.width = `${Math.min(100, Math.max(0, view.progress * 100)).toFixed(1)}%`;
+    const card = document.getElementById(`card-${id}`);
+    return Boolean(card && card.dataset.phase !== view.phase);
 }
 
 function render() {
@@ -861,69 +1082,68 @@ function render() {
     const grid = document.getElementById("devicesGrid");
     if (!grid) return;
 
+    lastLinkState = getLocalLink().state;
+    renderLocalLink();
     renderDashboardSummary();
+    renderFilterChips();
 
     if (!db.devices.length) {
         grid.innerHTML = `<div class="empty-state">No hay terminales registradas todavía.</div>`;
         return;
     }
 
-    grid.innerHTML = db.devices.map(dev => {
-        const timerState = getDeviceTimerState(dev);
+    const visible = db.devices.filter(matchesFilter);
+    if (!visible.length) {
+        grid.innerHTML = `<div class="empty-state">Ninguna terminal en esta vista.</div>`;
+        return;
+    }
+
+    grid.innerHTML = visible.map(dev => {
+        const id = escapeHTML(dev.id);
+        const state = getOperationalState(dev);
         const status = getDeviceStatus(dev);
-        let cardClass = `card ${dev.type === "PC" ? "pc" : ""}`;
-        if (dev.isOffline) cardClass += " offline";
-        if (getOperationalState(dev) === "session") cardClass += " active";
-        if (getOperationalState(dev) === "maintenance") cardClass += " updating";
-        if (status.cls === "time-up") cardClass += " time-up";
+        const view = getSessionView(dev);
+        const cardClass = ["card", `state-${state}`, dev.type === "PC" ? "pc" : "", dev.isOffline ? "offline" : ""].filter(Boolean).join(" ");
+        const controls = Number(dev.controls) || 1;
+        const chips = [];
+        if (state === "session" && dev.type === "Xbox") chips.push(`${controls} control${controls === 1 ? "" : "es"}`);
+        if (state === "session" && getSessionMode(dev) === "promo") chips.push("Promo TD");
+        if (state === "session" && getSessionMode(dev) === "limited") chips.push(getRequestedTimeLabel(dev));
 
-        const controlsInfo = dev.type === "Xbox" && dev.running
-            ? `<span class="detail-chip">${Number(dev.controls) || 1} control${Number(dev.controls) === 1 ? "" : "es"}</span>`
-            : "";
-        const promoInfo = getSessionMode(dev) === "promo" && dev.running ? `<span class="detail-chip">Promo TD · sesión protegida</span>` : "";
-
-        let observerText = "Esperando actividad del sistema local";
-        let observerClass = "";
-        if (getOperationalState(dev) === "session") observerText = "Sesión activa en el local";
-        if (getOperationalState(dev) === "maintenance") { observerText = "Equipo en mantenimiento"; observerClass = "updating"; }
-        if (dev.isOffline) { observerText = "Terminal reportada sin conexión"; observerClass = "offline"; }
-
-        return `
-            <article class="${cardClass}" id="card-${escapeHTML(dev.id)}">
-                <div class="card-header">
-                    <div class="device-identity">
-                        <div class="device-name-row">
-                            <span class="badge ${dev.type === "PC" ? "badge-pc" : "badge-xbox"}">${escapeHTML(dev.type)}</span>
-                            <h3 class="device-title">${escapeHTML(dev.name)}</h3>
-                        </div>
-                        <div class="device-network">
-                            <span class="ip-label">${escapeHTML(dev.ip || "Sin IP")}</span>
-                            ${dev.monitorIp ? `<span class="ip-label">Monitor ${escapeHTML(dev.monitorIp)}</span>` : ""}
-                        </div>
-                    </div>
-                    <span class="device-status-pill ${status.cls}">${status.text}</span>
-                </div>
-
-                <div class="session-panel">
-                    <div class="session-label-row">
-                        <span class="session-label">Tiempo de sesión</span>
-                        <span class="requested-time-label">${escapeHTML(getRequestedTimeLabel(dev))}</span>
-                    </div>
-                    <div class="timer-display" id="timer-${escapeHTML(dev.id)}">${escapeHTML(timerState.tStr)}</div>
-                    <div class="cost-row">
-                        <div>
-                            <div class="cost-caption">Cobro estimado</div>
-                            <div class="cost-display" id="cost-${escapeHTML(dev.id)}">${escapeHTML(timerState.cStr)}</div>
-                        </div>
-                        <div class="session-details">${controlsInfo}${promoInfo}</div>
+        const header = `
+            <div class="card-header">
+                <div class="device-identity">
+                    <div class="device-name-row">
+                        <span class="badge ${dev.type === "PC" ? "badge-pc" : "badge-xbox"}">${escapeHTML(dev.type)}</span>
+                        <h3 class="device-title">${escapeHTML(dev.name)}</h3>
                     </div>
                 </div>
+                <span class="device-status-pill ${status.cls}">${escapeHTML(status.text)}</span>
+            </div>`;
 
-                <div class="remote-observer-note ${observerClass}">
-                    <strong>Supervisión remota</strong>
-                    <span>${escapeHTML(observerText)}</span>
+        if (state === "available") {
+            return `<article class="${cardClass}" id="card-${id}" data-phase="${view.phase}">${header}
+                <div class="available-hero" style="margin-bottom:0">
+                    <span class="available-dot"></span>
+                    <div><strong>${dev.isOffline ? "Sin conexión" : "Disponible"}</strong><small>${escapeHTML(view.sub)}</small></div>
+                </div></article>`;
+        }
+
+        return `<article class="${cardClass}" id="card-${id}" data-phase="${view.phase}">${header}
+            <div class="session-panel" style="margin-bottom:0">
+                <div class="session-label-row">
+                    <span class="session-label" id="tlabel-${id}">${escapeHTML(view.label)}</span>
+                    <span class="session-chips">${chips.map(c => `<span class="detail-chip">${escapeHTML(c)}</span>`).join("")}</span>
                 </div>
-            </article>`;
+                <div class="timer-display" id="timer-${id}">${escapeHTML(view.main)}</div>
+                <div class="timer-sub" id="tsub-${id}">${escapeHTML(view.sub)}</div>
+                ${view.progress != null ? `<div class="time-bar"><span id="bar-${id}" style="width:${Math.min(100, view.progress * 100).toFixed(1)}%"></span></div>` : ""}
+                ${state === "session" ? `
+                <div class="cost-row">
+                    <span class="cost-caption">Cobro estimado</span>
+                    <span class="cost-display" id="cost-${id}">${escapeHTML(formatMoney(getSessionEstimate(dev)))}</span>
+                </div>` : ""}
+            </div></article>`;
     }).join("");
 }
 
@@ -1274,16 +1494,14 @@ function renderHistoryTable() {
 
 function actualizarRelojesEnVivo() {
     if (!currentRole || !db.devices) return;
+    // Si el local se cerró o volvió, se redibuja todo (banner, estados, conteos).
+    if (getLocalLink().state !== lastLinkState) { render(); return; }
+    let phaseChanged = false;
     db.devices.forEach(dev => {
-        const timerEl = document.getElementById(`timer-${dev.id}`);
-        const costEl = document.getElementById(`cost-${dev.id}`);
-        if (!timerEl || !costEl) return;
-        if (dev.running || dev.isUpdating) {
-            const state = getDeviceTimerState(dev);
-            timerEl.textContent = state.tStr;
-            costEl.textContent = state.cStr;
-        }
+        if (getOperationalState(dev) !== "available" && paintLiveCard(dev)) phaseChanged = true;
     });
+    if (phaseChanged) { render(); return; }
+    renderLocalLink();
     renderDashboardSummary();
 }
 
@@ -1326,5 +1544,5 @@ window.addEventListener("offline", () => {
 setInterval(() => {
     const liveClock = document.getElementById("liveClock");
     if (liveClock) liveClock.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    if (currentRole && db.devices.some(d => d.running || d.isUpdating)) actualizarRelojesEnVivo();
+    if (currentRole) actualizarRelojesEnVivo();
 }, 1000);
