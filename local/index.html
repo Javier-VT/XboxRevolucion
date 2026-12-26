@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- Xbox Revolución Control Center · 2.7 · se carga desde Render mediante instalar-en-local/index.html -->
+<!-- Xbox Revolución Control Center · 2.8 · se carga desde Render mediante instalar-en-local/index.html -->
 <html lang="es">
 <head>
     <meta charset="UTF-8">
@@ -445,6 +445,23 @@
             <div class="modal-actions">
                 <button class="btn btn-primary" onclick="confirmarTransferencia()">Confirmar cambio</button>
                 <button class="btn btn-ghost" onclick="cerrarModalTransferencia()">Cancelar</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="permitModalOverlay" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="permitModalTitle">
+        <div class="modal-card">
+            <div class="modal-head">
+                <p class="eyebrow">PERMISO SIN COBRO</p>
+                <h3 id="permitModalTitle">Usar permiso en <span id="permitDeviceLabel"></span></h3>
+            </div>
+            <input type="hidden" id="permitDeviceId">
+            <label class="modal-label" for="permitCode">Código que te dio el propietario</label>
+            <input type="text" id="permitCode" class="permit-code-input" inputmode="numeric" maxlength="7" autocomplete="off" placeholder="000000">
+            <p class="permit-error" id="permitError" role="alert"></p>
+            <div class="modal-actions">
+                <button class="btn btn-primary" id="permitConfirmBtn" onclick="confirmarPermiso()">Encender consola</button>
+                <button class="btn btn-ghost" onclick="cerrarModalPermiso()">Cancelar</button>
             </div>
         </div>
     </div>

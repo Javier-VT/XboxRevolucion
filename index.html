@@ -157,6 +157,8 @@
                         </article>
                     </div>
 
+                    <button class="btn btn-secondary permit-open-btn" type="button" onclick="abrirPermiso()">Crear código de permiso</button>
+
                     <div class="filter-chips" id="filterChips" role="group" aria-label="Filtrar terminales"></div>
 
                     <div class="grid" id="devicesGrid"></div>
@@ -306,6 +308,32 @@
                     </div>
                 </section>
             </main>
+        </div>
+    </div>
+
+    <div id="permitModalOverlay" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="permitTitle">
+        <div class="modal-card">
+            <div class="modal-head">
+                <p class="eyebrow">PERMISO SIN COBRO</p>
+                <h3 id="permitTitle">Permiso</h3>
+            </div>
+            <div id="permitForm">
+                <p class="modal-copy" id="permitHelp"></p>
+                <label class="modal-label" for="permitWho">¿Quién la va a usar?</label>
+                <select id="permitWho"></select>
+                <label class="modal-label" for="permitMinutes">Minutos permitidos</label>
+                <div class="quick-times permit-times">
+                    <button type="button" class="quick-chip" data-permit-min="30" onclick="elegirMinutosPermiso(30)">30m</button>
+                    <button type="button" class="quick-chip" data-permit-min="60" onclick="elegirMinutosPermiso(60)">1 h</button>
+                    <button type="button" class="quick-chip" data-permit-min="120" onclick="elegirMinutosPermiso(120)">2 h</button>
+                    <button type="button" class="quick-chip" data-permit-min="180" onclick="elegirMinutosPermiso(180)">3 h</button>
+                </div>
+                <input type="number" id="permitMinutes" min="1" max="720" inputmode="numeric" value="60" oninput="marcarMinutosPermiso()">
+                <div class="modal-actions"><button class="btn btn-primary" id="permitSubmit" onclick="confirmarPermiso()">Crear código</button></div>
+            </div>
+            <div id="permitResult"></div>
+            <div id="permitList"></div>
+            <div class="modal-actions"><button class="btn btn-ghost" onclick="cerrarPermiso()">Cerrar</button></div>
         </div>
     </div>
 

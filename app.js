@@ -14,7 +14,11 @@ const firebaseConfig = {
     appId: "1:681073353068:web:4b0b0af8bbf0d2e667d349"
 };
 
-const APP_VERSION = "web-2.7.0";
+const APP_VERSION = "web-2.8.0";
+const PERMITS_PATH = "xbox_rev_presence/permits";
+const COMMANDS_PATH = "xbox_rev_presence/commands";
+const PERMIT_TTL_MS = 12 * 60 * 60 * 1000;   // un código sin usar vence a las 12 h
+const LONG_SESSION_MS = 14 * 60 * 60 * 1000;
 const PRESENCE_PATH = "xbox_rev_presence/local"; // lo publica el sistema del local; nodo aparte
 const LOCAL_STALE_MS = 75 * 1000;    // sin latido en este lapso = el local dejó de reportar
 const DB_PATH = "xbox_rev_db";
@@ -41,6 +45,8 @@ let localPresence = null;            // último reporte del sistema del local
 let presenceLoaded = false;
 let lastLinkState = null;
 let deviceFilter = "all";
+let permits = {};
+let permitDeviceId = null;           // null = crear código; id = encender esa consola
 
 let db = createDefaultDB();
 
@@ -296,6 +302,11 @@ function initFirebase() {
             localPresence = null;
             if (currentRole) render();
         });
+
+        database.ref(PERMITS_PATH).on("value", snapshot => {
+            permits = snapshot.val() || {};
+            renderPermitList();
+        }, error => console.warn("Permisos no disponibles:", error));
 
         database.ref(DB_PATH).on("value", snapshot => {
             const data = snapshot.val();
@@ -792,7 +803,7 @@ function getBillableMs(dev) {
 }
 
 function calcularCobroEfectivo(tipo, controles, msTranscurridos, esPromoTD, limit = null, controlLog = null) {
-    if (esPromoTD && tipo === "Xbox") return PROMO_TD_PRICE;
+    if (esPromoTD) return PROMO_TD_PRICE;
     const mins = Number(msTranscurridos) / 60000;
     if (mins < 1) return 0.00;
 
@@ -832,6 +843,7 @@ function calcularCobroEfectivo(tipo, controles, msTranscurridos, esPromoTD, limi
 }
 
 function getSessionEstimate(dev) {
+    if (dev.courtesy) return 0;
     return calcularCobroEfectivo(dev.type, dev.controls, getBillableMs(dev), getSessionMode(dev) === "promo", null, dev.extraControlLog);
 }
 
@@ -852,7 +864,7 @@ function getDayRevenue() {
         });
         dayTotalsCache = { key, total };
     }
-    const promos = db.devices.filter(d => getOperationalState(d) === "session" && getSessionMode(d) === "promo" && d.type === "Xbox").length;
+    const promos = db.devices.filter(d => getOperationalState(d) === "session" && getSessionMode(d) === "promo").length;
     return dayTotalsCache.total + promos * PROMO_TD_PRICE;
 }
 
@@ -925,8 +937,8 @@ function getSessionView(dev) {
             } else {
                 Object.assign(view, {
                     label: "Tiempo agotado",
-                    main: clockText(limitMs),
-                    sub: "El local la cobra y libera automáticamente",
+                    main: clockText(Math.min(raw, limitMs)),
+                    sub: "Consola apagada · pendiente de cobro en la caja",
                     progress: 1,
                     phase: "over"
                 });
@@ -941,9 +953,16 @@ function getSessionView(dev) {
         } else {
             Object.assign(view, { label: "Tiempo jugado", main: clockText(raw), sub: `${started} · tiempo libre`, phase: "ok" });
         }
-        if (dev.isOffline) {
+        if (dev.isOffline && !dev.forcedOff) {
             view.phase = "paused";
             view.sub = "En pausa: la terminal no responde";
+        }
+        if (dev.forcedOff && dev.stateReason === "closure-freeze") {
+            Object.assign(view, { label: "Detenida al cerrar el local", main: clockText(getElapsedMs(dev)), progress: null, phase: "over",
+                sub: `Contó hasta las ${hourText(dev.forcedOffAt)} · falta cobrar` });
+        } else if (raw > LONG_SESSION_MS && !dev.forcedOff) {
+            view.phase = "over";
+            view.sub = "Más de 14 horas: confirma con el local si quedó olvidada";
         }
         if (isLocalSilent()) {
             const link = getLocalLink();
@@ -977,7 +996,10 @@ function getDeviceStatus(dev) {
         const phase = getSessionView(dev).phase;
         if (phase === "stale") return { text: "Sin confirmar", cls: "stale" };
         if (phase === "paused") return { text: "En pausa", cls: "offline" };
+        if (phase === "over" && !dev.forcedOff && getRawElapsedMs(dev) > LONG_SESSION_MS) return { text: "Revisar", cls: "time-up" };
+        if (phase === "over" && dev.stateReason === "closure-freeze") return { text: "Falta cobrar", cls: "time-up" };
         if (phase === "over") return { text: "Tiempo agotado", cls: "time-up" };
+        if (phase === "ok" && dev.courtesy) return { text: "Permiso", cls: "active" };
         if (phase === "tolerance") return { text: "Tolerancia", cls: "time-up" };
         if (phase === "warn") return { text: "Por terminar", cls: "warn" };
         return { text: "En uso", cls: "active" };
@@ -1108,6 +1130,7 @@ function render() {
         const chips = [];
         if (state === "session" && dev.type === "Xbox") chips.push(`${controls} control${controls === 1 ? "" : "es"}`);
         if (state === "session" && getSessionMode(dev) === "promo") chips.push("Promo TD");
+        if (state === "session" && dev.courtesy) chips.push(`Permiso · ${dev.courtesy.who || "Empleado"}`);
         if (state === "session" && getSessionMode(dev) === "limited") chips.push(getRequestedTimeLabel(dev));
 
         const header = `
@@ -1123,14 +1146,14 @@ function render() {
 
         if (state === "available") {
             return `<article class="${cardClass}" id="card-${id}" data-phase="${view.phase}">${header}
-                <div class="available-hero" style="margin-bottom:0">
+                <div class="available-hero" style="margin-bottom:${dev.isOffline ? 0 : 12}px">
                     <span class="available-dot"></span>
                     <div><strong>${dev.isOffline ? "Sin conexión" : "Disponible"}</strong><small>${escapeHTML(view.sub)}</small></div>
-                </div></article>`;
+                </div>${dev.isOffline ? "" : `<button class="btn btn-secondary permit-card-btn" onclick="abrirPermiso('${id}')">Encender sin cobro</button>`}</article>`;
         }
 
         return `<article class="${cardClass}" id="card-${id}" data-phase="${view.phase}">${header}
-            <div class="session-panel" style="margin-bottom:0">
+            <div class="session-panel" style="margin-bottom:${dev.courtesy ? 12 : 0}px">
                 <div class="session-label-row">
                     <span class="session-label" id="tlabel-${id}">${escapeHTML(view.label)}</span>
                     <span class="session-chips">${chips.map(c => `<span class="detail-chip">${escapeHTML(c)}</span>`).join("")}</span>
@@ -1140,10 +1163,10 @@ function render() {
                 ${view.progress != null ? `<div class="time-bar"><span id="bar-${id}" style="width:${Math.min(100, view.progress * 100).toFixed(1)}%"></span></div>` : ""}
                 ${state === "session" ? `
                 <div class="cost-row">
-                    <span class="cost-caption">Cobro estimado</span>
+                    <span class="cost-caption">${dev.courtesy ? "Sin cobro" : "Cobro estimado"}</span>
                     <span class="cost-display" id="cost-${id}">${escapeHTML(formatMoney(getSessionEstimate(dev)))}</span>
                 </div>` : ""}
-            </div></article>`;
+            </div>${state === "session" && dev.courtesy ? `<button class="btn btn-danger permit-card-btn" onclick="terminarPermiso('${id}')">Apagar y terminar permiso</button>` : ""}</article>`;
     }).join("");
 }
 
@@ -1516,6 +1539,133 @@ function refreshUI() {
         cargarPreciosUI();
         poblarFiltroCajerosAdmin();
         renderHistoryTable();
+    }
+}
+
+// ===================================================================
+// PERMISOS SIN COBRO
+// Este panel nunca enciende nada por sí mismo: deja una orden que ejecuta la Caja,
+// o un código de un solo uso que el empleado escribe en la Caja.
+// Todo vive en xbox_rev_presence, fuera de xbox_rev_db.
+// ===================================================================
+function abrirPermiso(deviceId = null) {
+    const dev = deviceId ? db.devices.find(d => String(d.id) === String(deviceId)) : null;
+    if (deviceId && getLocalLink().state !== "online") {
+        return toast("El local no está en línea", "Para encender desde aquí la Caja debe estar abierta. Puedes crear un código.", "warning");
+    }
+    permitDeviceId = dev ? dev.id : null;
+    document.getElementById("permitTitle").textContent = dev ? `Encender ${dev.name} sin cobro` : "Crear código de permiso";
+    document.getElementById("permitHelp").textContent = dev
+        ? "La consola se enciende ahora mismo y se apaga sola al terminar el tiempo."
+        : "El empleado lo escribe en la Caja, en “Usar permiso”. Sirve una vez y vence en 12 horas.";
+    document.getElementById("permitSubmit").textContent = dev ? "Encender ahora" : "Crear código";
+    const select = document.getElementById("permitWho");
+    select.innerHTML = db.employees.map(e => `<option value="${escapeHTML(e.name)}">${escapeHTML(e.name)}</option>`).join("") + `<option value="Invitado">Otra persona</option>`;
+    elegirMinutosPermiso(60);
+    document.getElementById("permitResult").innerHTML = "";
+    document.getElementById("permitForm").style.display = "";
+    renderPermitList();
+    document.getElementById("permitModalOverlay").style.display = "flex";
+}
+
+function cerrarPermiso() {
+    document.getElementById("permitModalOverlay").style.display = "none";
+}
+
+function elegirMinutosPermiso(mins) {
+    document.getElementById("permitMinutes").value = String(mins);
+    marcarMinutosPermiso();
+}
+
+function marcarMinutosPermiso() {
+    const value = document.getElementById("permitMinutes").value;
+    document.querySelectorAll("[data-permit-min]").forEach(c => c.classList.toggle("selected", c.dataset.permitMin === value));
+}
+
+async function confirmarPermiso() {
+    const minutes = Number.parseInt(document.getElementById("permitMinutes").value, 10);
+    const who = document.getElementById("permitWho").value || "Empleado";
+    if (!(minutes >= 1 && minutes <= 720)) return toast("Tiempo no válido", "Escribe entre 1 y 720 minutos.", "warning");
+    if (!database || !cloudConnected) return toast("Sin conexión", "Espera a que vuelva Internet e intenta de nuevo.", "warning");
+    const btn = document.getElementById("permitSubmit");
+    btn.disabled = true;
+    try {
+        if (permitDeviceId) {
+            const dev = db.devices.find(d => String(d.id) === String(permitDeviceId));
+            const ok = await enviarOrden({ type: "grant", deviceId: permitDeviceId, minutes, who });
+            if (ok) { cerrarPermiso(); toast("Consola encendida", `${dev?.name || "Terminal"}: ${minutes} min sin cobro para ${who}.`); }
+        } else {
+            await crearCodigo(minutes, who);
+        }
+    } catch (error) {
+        console.error("Permiso no guardado:", error);
+        toast("No se pudo dar el permiso", "Firebase rechazó el cambio. Revisa que las reglas permitan xbox_rev_presence.", "danger");
+    } finally {
+        btn.disabled = false;
+    }
+}
+
+function nuevoCodigo() {
+    const n = new Uint32Array(1);
+    let code;
+    do { crypto.getRandomValues(n); code = String(100000 + (n[0] % 900000)); } while (permits[code]);
+    return code;
+}
+
+async function crearCodigo(minutes, who) {
+    const now = serverNow();
+    // Se limpian códigos usados o vencidos hace más de una semana.
+    const cleanup = {};
+    Object.entries(permits).forEach(([key, p]) => { if (now - Number(p?.expiresAt || 0) > 7 * 86400000) cleanup[key] = null; });
+    const code = nuevoCodigo();
+    await database.ref(PERMITS_PATH).update({ ...cleanup, [code]: { minutes, who, createdAt: now, expiresAt: now + PERMIT_TTL_MS } });
+    document.getElementById("permitForm").style.display = "none";
+    document.getElementById("permitResult").innerHTML = `
+        <div class="permit-code">${code.slice(0, 3)} ${code.slice(3)}</div>
+        <p class="permit-code-note">${escapeHTML(who)} · ${minutes} min sin cobro · un solo uso</p>`;
+}
+
+function renderPermitList() {
+    const el = document.getElementById("permitList");
+    if (!el) return;
+    const now = serverNow();
+    const active = Object.entries(permits).filter(([, p]) => p && !p.usedAt && now < Number(p.expiresAt));
+    el.innerHTML = permitDeviceId || !active.length ? "" : `<span class="modal-label">Códigos sin usar</span>` + active.map(([code, p]) => `
+        <div class="permit-row"><span><b>${escapeHTML(code.slice(0, 3))} ${escapeHTML(code.slice(3))}</b> ${escapeHTML(p.who)} · ${Number(p.minutes)} min · vence ${escapeHTML(serverHourText(p.expiresAt))}</span>
+        <button class="btn btn-ghost btn-compact" onclick="cancelarCodigo('${escapeHTML(code)}')">Cancelar</button></div>`).join("");
+}
+
+function cancelarCodigo(code) {
+    database.ref(`${PERMITS_PATH}/${code}`).set(null)
+        .then(() => toast("Código cancelado", "Ya no se puede usar."))
+        .catch(() => toast("No se pudo cancelar", "Intenta de nuevo.", "danger"));
+}
+
+// Envía la orden y espera a que la Caja confirme; nunca se da por hecha.
+async function enviarOrden(order) {
+    const id = `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const ref = database.ref(`${COMMANDS_PATH}/${id}`);
+    await ref.set({ ...order, createdAt: window.firebase.database.ServerValue.TIMESTAMP });
+    let result = null;
+    for (let i = 0; i < 24 && !result; i++) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+        const value = (await ref.once("value")).val();
+        if (value?.status === "done" || value?.status === "error") result = value;
+    }
+    await ref.set(null).catch(() => {});
+    if (result?.status === "done") return true;
+    toast("La Caja no realizó la orden", result?.message || "No respondió. Revisa que esté abierta y con la versión 2.8.", "danger");
+    return false;
+}
+
+async function terminarPermiso(id) {
+    const dev = db.devices.find(d => String(d.id) === String(id));
+    if (!dev || !confirm(`¿Apagar ${dev.name} y terminar el permiso?`)) return;
+    if (getLocalLink().state !== "online") return toast("El local no está en línea", "La Caja debe estar abierta para apagarla desde aquí.", "warning");
+    try {
+        if (await enviarOrden({ type: "end", deviceId: dev.id })) toast("Permiso terminado", `${dev.name} se apagó.`);
+    } catch (_) {
+        toast("No se pudo enviar la orden", "Firebase rechazó el cambio.", "danger");
     }
 }
 

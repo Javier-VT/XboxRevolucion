@@ -1,4 +1,18 @@
-# Xbox Revolución · v2.7
+# Xbox Revolución · v2.8
+
+## Cambios de la 2.8
+
+**Sincronización**
+- Si ocurrían dos cambios mientras la Caja estaba guardando (p. ej. aviso + autocobro), el segundo no llegaba a Firebase y el propietario veía la consola "en uso" indefinidamente. Corregido, y cada 30 s la Caja compara su estado con la nube y lo corrige.
+- Rentas que quedan abiertas al cerrar el local (6 h sin sistema, o 1 h o más con cambio de día): el tiempo se detiene en la última señal, la consola se apaga y la tarjeta dice "Falta cobrar".
+- Los cortes por tiempo y por Promo siguen funcionando aunque el cajero haya cerrado sesión.
+- Más de 14 horas seguidas: la tarjeta avisa "Revisar".
+
+**Traspaso PC ↔ consola:** la Promo conserva su precio fijo de $120 en PC, conserva las pausas, y ya se puede iniciar en una PC. Una renta terminada no se puede traspasar.
+
+**Permisos sin cobro:** el propietario usa "Encender sin cobro" en una terminal libre, o "Crear código de permiso" (6 dígitos, un uso, 12 h), que el empleado escribe en la Caja con "Usar permiso". Quedan en el historial como "Permiso · nombre" con $0.
+
+**Datos:** códigos y órdenes viven en `xbox_rev_presence/permits` y `xbox_rev_presence/commands`. En `xbox_rev_db` solo se añaden el campo `courtesy` a la terminal mientras dura un permiso y `permiso` en su registro del historial.
 
 Un solo repositorio para las dos versiones:
 

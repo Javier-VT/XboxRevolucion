@@ -1,5 +1,5 @@
 // ===================================================================
-// Xbox Revolución · Control Center 2.6.0 · Estado atómico
+// Xbox Revolución · Control Center 2.8.0 · Estado atómico
 // Versión modular: index.html + style.css + app.js + logo.png
 // Interfaz profesional + conexión directa + protección local + recuperación ante cortes
 // ===================================================================
@@ -17,7 +17,7 @@ const firebaseConfig = {
     appId: "1:681073353068:web:4b0b0af8bbf0d2e667d349"
 };
 
-const APP_VERSION = "2.7.0";
+const APP_VERSION = "2.8.0";
 const DB_PATH = "xbox_rev_db";
 const CLAVE_ADMIN = "1980";
 
@@ -62,6 +62,12 @@ const LIMIT_TOLERANCE_MINUTES = 5;   // tolerancia tras el límite; al terminar 
 const MAX_CONTROLS = 4;             // máximo de controles por consola
 const PROMO_TD_PRICE = 120;         // precio fijo de Promo Todo el Día
 const PRESENCE_PATH = "xbox_rev_presence/local"; // nodo aparte: no toca xbox_rev_db
+const PERMITS_PATH = "xbox_rev_presence/permits";   // códigos de permiso que crea el propietario
+const COMMANDS_PATH = "xbox_rev_presence/commands"; // órdenes remotas del propietario
+const COMMAND_TTL_MS = 90 * 1000;           // una orden vieja nunca enciende una consola
+const RECONCILE_INTERVAL_MS = 30 * 1000;
+const CLOSURE_GAP_MS = 6 * 60 * 60 * 1000;  // sin sistema 6 h o más = local cerrado
+const LONG_SESSION_MS = 14 * 60 * 60 * 1000; // ninguna renta normal dura tanto
 const PRESENCE_INTERVAL_MS = 20 * 1000;
 const UPDATE_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 
@@ -71,6 +77,14 @@ let presenceArmed = false;
 let presenceErrorReported = false;
 const presenceStartedAt = Date.now();
 let skipUnloadWarning = false;
+let hadLogin = false;                // ya entró alguien desde que se abrió el sistema
+let previousPresence = null;         // última señal que dejó el sistema antes de abrir
+let previousPresenceResolved = false;
+let closureGapChecked = false;
+let lastClockTickAt = Date.now();
+let guardRepairTimer = null;
+const handledCommands = new Set();
+let permitAttempts = [];
 
 // -------------------------------------------------------------------
 // 3. ESTADO DE EJECUCIÓN
@@ -234,6 +248,18 @@ function isLegacyFactoryDemoState(raw) {
 }
 
 
+// Permiso sin cobro autorizado por el propietario. Orden de campos fijo: el estado
+// se compara como texto y Firebase devuelve las claves ordenadas alfabéticamente.
+function normalizeCourtesy(value) {
+    if (!value || typeof value !== "object" || !value.id) return null;
+    return {
+        id: String(value.id),
+        minutes: Number(value.minutes) || 0,
+        via: value.via === "codigo" ? "codigo" : "panel",
+        who: String(value.who || "Empleado")
+    };
+}
+
 function normalizeSessionModeValue(value) {
     return ["free", "limited", "promo"].includes(value) ? value : null;
 }
@@ -330,6 +356,7 @@ function enforceOperationalState(device) {
     if (!device) return device;
     const state = inferOperationalState(device);
     device.operationalState = state;
+    device.courtesy = state === "session" ? normalizeCourtesy(device.courtesy) : null;
     device.stateRevision = Math.max(0, Number(device.stateRevision) || 0);
     device.stateChangedAt = Number(device.stateChangedAt) || null;
     device.stateChangedBy = device.stateChangedBy || null;
@@ -409,6 +436,8 @@ function transitionOperationalState(device, newState, reason = "manual") {
     device.stateReason = reason;
     device.operationalState = normalizeOperationalStateValue(newState) || "available";
 
+    device.courtesy = null;
+
     if (device.operationalState === "session") {
         device.running = true;
         device.isUpdating = false;
@@ -474,7 +503,7 @@ const DEVICE_CRITICAL_FIELDS = Object.freeze([
     "operationalState", "stateRevision", "stateEventId", "statePrevEventId", "stateChangedAt", "stateChangedBy", "stateReason",
     "running", "start", "limit", "esPromoTD", "controls", "extraControlLog", "sessionId", "sessionMode",
     "isUpdating", "updateMode", "updateStart", "updateLimitMins", "maintenanceId",
-    "blinkTriggered", "forcedOff", "forcedOffAt", "toleranceFreeMs", "pausedTime"
+    "blinkTriggered", "forcedOff", "forcedOffAt", "toleranceFreeMs", "pausedTime", "courtesy"
 ]);
 
 function pickFields(source, fields) {
@@ -676,15 +705,12 @@ function mergeDevicesAgainstLatest(baseDevices, localDevices, remoteValue) {
         }
 
         if (fieldsChanged(baseDev, localDev, DEVICE_CRITICAL_FIELDS)) {
-            const baseFp = deviceCriticalFingerprint(baseDev);
-            const remoteFp = deviceCriticalFingerprint(remoteDev);
-            const localFp = deviceCriticalFingerprint(localDev);
+            // La Caja es la única que cambia el estado de una renta. Su estado gana
+            // siempre, salvo que Firebase tenga una revisión estrictamente mayor.
+            // Es la misma regla de protectOperationalStates, para que ambas converjan.
             const remoteRev = Number(remoteDev.stateRevision) || 0;
             const localRev = Number(localDev.stateRevision) || 0;
-            const baseRev = Number(baseDev.stateRevision) || 0;
-            const predecessorMatches = localDev.statePrevEventId && String(localDev.statePrevEventId) === String(remoteDev.stateEventId || "");
-
-            if (remoteFp === baseFp || remoteFp === localFp || predecessorMatches || (localRev > remoteRev && remoteRev <= baseRev)) {
+            if (localRev >= remoteRev) {
                 applyFields(merged, localDev, DEVICE_CRITICAL_FIELDS);
             } else {
                 conflicts.push(`${remoteDev.name || id}: conflicto de estado; se conservó el estado más reciente de Firebase.`);
@@ -749,6 +775,7 @@ function normalizeDB(raw) {
         updateMode: device?.updateMode || null,
         updateStart: Number(device?.updateStart) || null,
         updateLimitMins: Number(device?.updateLimitMins) || 0,
+        courtesy: normalizeCourtesy(device?.courtesy),
         blinkTriggered: Boolean(device?.blinkTriggered),
         forcedOff: Boolean(device?.forcedOff),
         forcedOffAt: Number(device?.forcedOffAt) || null,
@@ -1210,6 +1237,7 @@ async function flushPendingSnapshot() {
     const snapshotToSend = deepClone(pendingSnapshot);
     const writeId = snapshotToSend.meta?.lastWriteId;
     const baseSnapshot = deepClone(pendingBaseSnapshot || lastRemoteSnapshot || snapshotToSend);
+    pendingBaseSnapshot = deepClone(baseSnapshot);
 
     if (lastRemoteSnapshot && hasMeaningfulBusinessData(lastRemoteSnapshot) && !hasMeaningfulBusinessData(snapshotToSend)) {
         preserveUnsyncedSnapshot(snapshotToSend, "bloqueado-por-proteccion-base-vacia");
@@ -1292,6 +1320,8 @@ async function flushPendingSnapshot() {
                 });
                 return out;
             }, undefined, false);
+            // Si un paso posterior falla y se reintenta, este cobro no se suma dos veces.
+            if (pendingBaseSnapshot) pendingBaseSnapshot.currentShift = deepClone(localShift);
         }
 
         // 5) Configuración administrativa: solo ramas realmente modificadas.
@@ -1306,10 +1336,14 @@ async function flushPendingSnapshot() {
         const confirmedRaw = confirmedSnap.val();
         if (!confirmedRaw) throw new Error("Firebase devolvió una base vacía después de guardar.");
         const confirmedDB = normalizeDB(confirmedRaw);
-        protectOperationalStates(confirmedDB);
+        // Se conserva lo que Firebase tiene DE VERDAD. Antes se guardaba la versión ya
+        // corregida con los candados locales: la Caja creía que la nube estaba al día y
+        // un cobro hecho durante un guardado jamás llegaba al panel del propietario.
+        const cloudTruth = deepClone(confirmedDB);
+        const cloudBehind = protectOperationalStates(confirmedDB);
 
         lastCloudSyncAt = Date.now();
-        lastRemoteSnapshot = deepClone(confirmedDB);
+        lastRemoteSnapshot = cloudTruth;
         lastRemoteWriteId = confirmedDB.meta?.lastWriteId || writeId || null;
         bootBaseRemoteWriteId = lastRemoteWriteId;
 
@@ -1322,7 +1356,7 @@ async function flushPendingSnapshot() {
             persistLocalBackup(db, false, "cloud-confirmed");
         } else {
             // No perder cambios locales que llegaron mientras Firebase escribía.
-            pendingBaseSnapshot = deepClone(confirmedDB);
+            pendingBaseSnapshot = deepClone(cloudTruth);
             db = normalizeDB(deepClone(pendingSnapshot));
             persistLocalBackup(db, true, "cloud-confirmed-hay-cambios-nuevos");
         }
@@ -1336,6 +1370,7 @@ async function flushPendingSnapshot() {
         renderSystemHealth();
         refreshUI();
         if (pendingSnapshot) flushPendingSnapshot();
+        else if (cloudBehind) scheduleGuardRepairSave();
     } catch (error) {
         saveInProgress = false;
         preserveUnsyncedSnapshot(snapshotToSend, "firebase-write-failed");
@@ -1345,13 +1380,34 @@ async function flushPendingSnapshot() {
     }
 }
 
-// La reparación solo se vuelve a guardar una vez cada 30 s: si Firebase insiste en
-// devolver el estado viejo, no se genera un ciclo de escrituras sin fin.
+// Reparación con espera mínima de 30 s: si Firebase insiste en devolver un estado
+// viejo no se genera un ciclo sin fin, pero la reparación nunca se descarta.
 function scheduleGuardRepairSave() {
-    const now = Date.now();
-    if (now - lastGuardRepairSaveAt < 30000) return;
-    lastGuardRepairSaveAt = now;
-    setTimeout(() => saveDB("session-mode-guard-repair"), 0);
+    if (guardRepairTimer) return;
+    const wait = Math.max(0, 30000 - (Date.now() - lastGuardRepairSaveAt));
+    guardRepairTimer = setTimeout(() => {
+        guardRepairTimer = null;
+        lastGuardRepairSaveAt = Date.now();
+        if (cloudDevicesDiffer()) saveDB("session-mode-guard-repair");
+    }, wait);
+}
+
+// ¿La nube tiene un estado distinto al que la Caja está operando?
+function cloudDevicesDiffer() {
+    if (!lastRemoteSnapshot || !initialCloudSnapshotResolved) return false;
+    const remoteById = new Map((lastRemoteSnapshot.devices || []).map(d => [String(d.id), d]));
+    return db.devices.some(dev => {
+        const remote = remoteById.get(String(dev.id));
+        return remote && (deviceCriticalFingerprint(remote) !== deviceCriticalFingerprint(dev)
+            || Boolean(remote.isOffline) !== Boolean(dev.isOffline));
+    });
+}
+
+// Red de seguridad: cada 30 s se compara la Caja con Firebase y se corrige la nube.
+function reconcileCloud() {
+    if (!ownsInstanceLock || !cloudConnected || saveInProgress) return;
+    if (pendingSnapshot) { flushPendingSnapshot(); return; }
+    if (cloudDevicesDiffer()) saveDB("reconcile");
 }
 
 function handleRemoteSnapshot(snapshot) {
@@ -1373,6 +1429,7 @@ function handleRemoteSnapshot(snapshot) {
     remoteDatabaseEmpty = false;
     cloudWriteArmed = true;
     const normalizedRemote = normalizeDB(remote);
+    const cloudTruth = deepClone(normalizedRemote); // sin corregir: es la base real para comparar
     const repairedSessionMode = protectActiveSessionModes(normalizedRemote);
     const remoteWriteId = normalizedRemote.meta?.lastWriteId || null;
 
@@ -1387,7 +1444,7 @@ function handleRemoteSnapshot(snapshot) {
             }
         }
 
-        lastRemoteSnapshot = deepClone(normalizedRemote);
+        lastRemoteSnapshot = cloudTruth;
         lastRemoteWriteId = remoteWriteId;
         bootBaseRemoteWriteId = remoteWriteId;
 
@@ -1397,6 +1454,7 @@ function handleRemoteSnapshot(snapshot) {
             lastCloudSyncAt = Date.now();
             persistLocalBackup(db, false, "cloud-initial-received");
             refreshUI();
+            checkClosureGap();
 
             if (repairedSessionMode) {
                 addSystemEvent("Protección de sesión", "Se rechazó un cambio remoto del tipo de una sesión activa durante la carga inicial.", "warning", false);
@@ -1409,6 +1467,7 @@ function handleRemoteSnapshot(snapshot) {
         // en esta misma versión remota.
         lastCloudSyncAt = Date.now();
         refreshUI();
+        checkClosureGap();
         if (cloudConnected) flushPendingSnapshot();
         return;
     }
@@ -1420,7 +1479,7 @@ function handleRemoteSnapshot(snapshot) {
         return;
     }
 
-    lastRemoteSnapshot = deepClone(normalizedRemote);
+    lastRemoteSnapshot = cloudTruth;
     lastRemoteWriteId = remoteWriteId;
     db = normalizedRemote;
     syncActiveSessionLocksFromDB();
@@ -1460,6 +1519,11 @@ function bindFirebaseListeners() {
             renderSystemHealth();
         }
     );
+
+    database.ref(COMMANDS_PATH).on("value", snapshot => {
+        const commands = snapshot.val() || {};
+        Object.keys(commands).forEach(id => handleOwnerCommand(id, commands[id]));
+    }, error => console.warn("Órdenes del propietario no disponibles:", error));
 }
 
 function initFirebase() {
@@ -1645,6 +1709,18 @@ function armPresence() {
     const ref = presenceRef();
     if (!ref || !cloudConnected || !ownsInstanceLock) return;
     const TS = window.firebase.database.ServerValue.TIMESTAMP;
+    if (!previousPresenceResolved) {
+        // Antes de anunciar "abierto" se lee cuándo se perdió la última señal.
+        const done = value => {
+            if (previousPresenceResolved) return;
+            previousPresence = value;
+            previousPresenceResolved = true;
+            checkClosureGap();
+            armPresence();
+        };
+        ref.once("value").then(snap => done(snap.val())).catch(() => done(null));
+        return;
+    }
     ref.onDisconnect().update({ online: false, lastSeen: TS, closedAt: TS, reason: "disconnect" })
         .then(() => ref.update(buildPresencePayload({ startedAt: presenceStartedAt })))
         .then(() => { presenceArmed = true; presenceErrorReported = false; })
@@ -1722,6 +1798,59 @@ function startHeartbeat() {
     heartbeatTimer = setInterval(() => writeHeartbeat("active"), HEARTBEAT_INTERVAL_MS);
 }
 
+function isClosureGap(from, to) {
+    const gap = to - from;
+    if (!(gap > 0)) return false;
+    const otroDia = new Date(from).toDateString() !== new Date(to).toDateString();
+    return gap >= CLOSURE_GAP_MS || (otroDia && gap >= 60 * 60 * 1000);
+}
+
+// El local estuvo cerrado con rentas abiertas: el tiempo se detiene en la última
+// señal del sistema. Sin esto una renta olvidada amanecía con 25 horas y su cobro.
+function freezeSessionsAt(from) {
+    const names = [];
+    db.devices.forEach(dev => {
+        if (getOperationalState(dev) !== "session" || dev.forcedOff || !dev.start) return;
+        if (Number(dev.start) >= from) return;
+        touchOperationalState(dev, "closure-freeze");
+        dev.forcedOffAt = dev.isOffline && dev.offlineSince ? Math.min(Number(dev.offlineSince), from) : from;
+        dev.forcedOff = true;
+        dev.offlineSince = null;
+        rememberDeviceStateLock(dev);
+        sendPowerCommand(dev, "off", { notifyFailure: false, retries: 1 });
+        names.push(dev.name);
+    });
+    if (!names.length) return;
+    const hora = new Date(from).toLocaleString([], { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+    addSystemEvent("Cierre del local", `${names.join(", ")}: el tiempo se detuvo en la última señal del sistema (${hora}). Falta cobrar.`, "warning", false);
+    saveDB("closure-freeze");
+    toast("Rentas abiertas al cerrar", `${names.join(", ")}: el tiempo se detuvo el ${hora}. Cóbralas para liberarlas.`, "warning", 12000);
+    render();
+}
+
+function checkClosureGap() {
+    if (closureGapChecked || !initialCloudSnapshotResolved || !previousPresenceResolved) return;
+    closureGapChecked = true;
+    const seenHere = Number(previousHeartbeat?.at) || 0;
+    const seenCloud = previousPresence?.lastSeen ? Number(previousPresence.lastSeen) - serverTimeOffsetMs : 0;
+    const from = Math.max(seenHere, seenCloud);
+    if (from && isClosureGap(from, Date.now())) freezeSessionsAt(from);
+}
+
+// La computadora se suspendió con el sistema abierto (no hubo recarga de página).
+function checkClockJump() {
+    const now = Date.now();
+    const from = lastClockTickAt;
+    lastClockTickAt = now;
+    if (now - from < 5 * 60 * 1000) return;
+    if (isClosureGap(from, now)) { freezeSessionsAt(from); return; }
+    previousHeartbeat = {
+        at: from, reason: "suspend", clientId: CLIENT_ID,
+        activeSessionIds: db.devices.filter(d => d.running).map(d => d.id)
+    };
+    if (currentRole) checkForInterruptedSessionRecovery();
+}
+
 function buildRecoveryCandidate(previous) {
     if (!previous?.at || !Array.isArray(previous.activeSessionIds) || previous.activeSessionIds.length === 0) return null;
 
@@ -1735,7 +1864,7 @@ function buildRecoveryCandidate(previous) {
 
     const affectedIds = previous.activeSessionIds.filter(id => {
         const dev = db.devices.find(d => d.id === id);
-        return Boolean(dev?.running);
+        return Boolean(dev?.running && !dev.forcedOff);
     });
 
     if (affectedIds.length === 0) return null;
@@ -2035,6 +2164,7 @@ function realizarLogin() {
     }
 
     currentRole = nombreValidado;
+    hadLogin = true;
     isAdminAuthenticated = esAdmin;
     errorMsg.style.display = "none";
     pinField.value = "";
@@ -2133,7 +2263,7 @@ function getBillableMs(dev) {
 }
 
 function calcularCobroEfectivo(tipo, controles, msTranscurridos, esPromoTD, limit = null, controlLog = null) {
-    if (esPromoTD && tipo === "Xbox") return PROMO_TD_PRICE;
+    if (esPromoTD) return PROMO_TD_PRICE; // tarifa fija también si la renta se pasó a PC
 
     // El límite solicitado controla avisos/corte, NO limita el cobro.
     // Siempre se cobra el tiempo realmente jugado hasta el cierre/corte físico.
@@ -2185,7 +2315,7 @@ function getToleranceMinutes(limit) {
 function pasarALibre(id) {
     if (!debounceAction(`free-${id}`)) return;
     const dev = db.devices.find(d => d.id === id);
-    if (!dev) return;
+    if (!dev || dev.courtesy) return; // un permiso conserva los minutos autorizados
 
     if (dev.limit) {
         const elapsed = getRawElapsedMs(dev);
@@ -2237,7 +2367,9 @@ function manejarParpadeos(dev, mins) {
     }
 
     if (mins >= (dev.limit + tolerance)) {
-        if (!dev.forcedOff) {
+        const acabaDeCortar = !dev.forcedOff;
+        if (acabaDeCortar) {
+            touchOperationalState(dev, "time-cutoff");
             dev.forcedOff = true;
             dev.forcedOffAt = Date.now();
             sendPowerCommand(dev, "off", { notifyFailure: true, retries: 1 });
@@ -2245,8 +2377,10 @@ function manejarParpadeos(dev, mins) {
             rememberActiveSessionLock(dev);
             addSystemEvent("Auto-apagado", `${dev.name} agotó su tolerancia de ${tolerance} min y recibió orden de apagado.`, "warning", false);
         }
-        // Si nadie la cobró, se cobra el tiempo solicitado y se libera sola.
-        cerrarSesionDispositivo(dev, { auto: true });
+        // Si nadie la cobró, se cobra el tiempo solicitado y se libera sola. Sin cajero
+        // en turno se corta la pantalla y el cobro espera al siguiente que entre.
+        if (currentRole || dev.courtesy) cerrarSesionDispositivo(dev, { auto: true });
+        else if (acabaDeCortar) saveDB("time-cutoff");
     }
 }
 
@@ -2315,10 +2449,13 @@ function cerrarSesionDispositivo(dev, { auto = false } = {}) {
     const billableMs = getBillableMs(dev);
     const closingMode = getSessionMode(dev);
     const closingSessionId = dev.sessionId || null;
-    const cobro = calcularCobroEfectivo(dev.type, dev.controls, billableMs, closingMode === "promo", dev.limit, dev.extraControlLog);
+    const courtesy = normalizeCourtesy(dev.courtesy);
+    const cobro = getSessionEstimate(dev);
 
     let tipoSesion = "Tiempo Libre";
-    if (dev.forcedOff && closingMode === "promo") tipoSesion = "Corte 8:00 PM (Promo TD)";
+    if (courtesy) tipoSesion = `Permiso · ${courtesy.who}`;
+    else if (dev.stateReason === "closure-freeze") tipoSesion = "Cierre del local";
+    else if (dev.forcedOff && closingMode === "promo") tipoSesion = "Corte 8:00 PM (Promo TD)";
     else if (auto) tipoSesion = "Auto-Cierre";
     else if (dev.forcedOff) tipoSesion = "Auto-Apagado";
     else if (closingMode === "promo") tipoSesion = "Promo TD";
@@ -2332,8 +2469,9 @@ function cerrarSesionDispositivo(dev, { auto = false } = {}) {
         deviceId: dev.id,
         cajero,
         durationMins: Math.ceil(ms / 60000),
-        billableMins: Math.ceil(billableMs / 60000),
-        toleranceFreeMins: Math.max(0, Math.ceil((ms - billableMs) / 60000)),
+        billableMins: courtesy ? 0 : Math.ceil(billableMs / 60000),
+        toleranceFreeMins: courtesy ? 0 : Math.max(0, Math.ceil((ms - billableMs) / 60000)),
+        ...(courtesy ? { permiso: courtesy } : {}),
         type: tipoSesion,
         sessionId: closingSessionId,
         sessionMode: closingMode,
@@ -2345,14 +2483,14 @@ function cerrarSesionDispositivo(dev, { auto = false } = {}) {
     initShifts();
     if (!db.currentShift[cajero]) db.currentShift[cajero] = { efectivoEsperado: 0, sobrantes: 0, sesiones: 0 };
     db.currentShift[cajero].efectivoEsperado += cobro;
-    db.currentShift[cajero].sesiones += 1;
+    if (!courtesy) db.currentShift[cajero].sesiones += 1;
 
     transitionOperationalState(dev, "available", auto ? "session-auto-close" : "session-close");
     rememberDeviceStateLock(dev);
     sendPowerCommand(dev, "off", { notifyFailure: true, retries: 1 });
     playBeep();
-    addSystemEvent("Cobro", `${dev.name} fue ${auto ? "cobrada y liberada automáticamente" : "liberada"} por ${formatMoney(cobro)}.`, auto ? "warning" : "info", false);
-    toast(auto ? "Cierre automático" : "Sesión cobrada", `${dev.name}: ${formatMoney(cobro)}`, auto ? "warning" : "success", 6000);
+    addSystemEvent(courtesy ? "Permiso" : "Cobro", courtesy ? `${dev.name}: terminó el permiso de ${courtesy.who} (${Math.ceil(ms / 60000)} min, sin cobro).` : `${dev.name} fue ${auto ? "cobrada y liberada automáticamente" : "liberada"} por ${formatMoney(cobro)}.`, auto ? "warning" : "info", false);
+    toast(courtesy ? "Permiso terminado" : (auto ? "Cierre automático" : "Sesión cobrada"), `${dev.name}: ${courtesy ? "sin cobro" : formatMoney(cobro)}`, auto ? "warning" : "success", 6000);
     saveDB("session-close");
     render();
     updateCajaUI();
@@ -2373,7 +2511,12 @@ function abrirModalTransferencia(sourceId) {
     if (getSessionMode(origen) !== "promo") equiposDisponibles = equiposDisponibles.filter(d => d.type === origen.type);
 
     if (equiposDisponibles.length === 0) {
-        toast("Sin destino compatible", getSessionMode(origen) !== "promo" ? "Para cambiar entre PC y Xbox se requiere Promo Todo el Día." : "No hay terminales libres disponibles.", "warning");
+        const promo = getSessionMode(origen) === "promo";
+        const sinRespuesta = db.devices.filter(d => !d.running && !d.isUpdating && d.isOffline && (promo || d.type === origen.type)).map(d => d.name);
+        const motivo = sinRespuesta.length
+            ? `Libres pero sin conexión: ${sinRespuesta.join(", ")}. Revisa su corriente y Wi-Fi.`
+            : (promo ? "Todas las terminales están ocupadas o en mantenimiento." : `No hay otra ${origen.type} libre. Para cambiar entre PC y Xbox se requiere Promo Todo el Día.`);
+        toast("No hay a dónde transferir", motivo, "warning", 7000);
         return;
     }
 
@@ -2398,7 +2541,7 @@ function confirmarTransferencia() {
     const origen = db.devices.find(d => d.id === sourceId);
     const destino = db.devices.find(d => d.id === targetId);
 
-    if (!origen || !destino) return;
+    if (!origen || !destino) return toast("Transferencia cancelada", "Una de las terminales ya no existe. Vuelve a intentar.", "warning");
     enforceOperationalState(origen);
     enforceOperationalState(destino);
     if (getOperationalState(origen) !== "session") return toast("Transferencia cancelada", "La terminal origen ya no tiene una renta activa.", "warning");
@@ -2409,8 +2552,12 @@ function confirmarTransferencia() {
         return;
     }
 
+    if (origen.forcedOff) return toast("Transferencia bloqueada", "Esta renta ya terminó; solo falta cobrarla.", "warning");
+
     if (!confirm(`CONFIRMAR TRANSFERENCIA\n\n${origen.name}  →  ${destino.name}\nModo: ${sessionModeLabel(getSessionMode(origen), origen.limit)}\n\nEsto apagará ${origen.name} y encenderá ${destino.name}. ¿Continuar?`)) return;
 
+    // Si el origen estaba sin conexión, su pausa se cierra aquí para no cobrarla.
+    const pausaPendiente = origen.isOffline && origen.offlineSince ? Math.max(0, Date.now() - Number(origen.offlineSince)) : 0;
     const session = {
         start: origen.start || Date.now(),
         sessionId: origen.sessionId || makeSessionId(origen),
@@ -2418,12 +2565,12 @@ function confirmarTransferencia() {
         limit: Number(origen.limit) || null,
         controls: Number(origen.controls) || 1,
         extraControlLog: Array.isArray(origen.extraControlLog) ? [...origen.extraControlLog] : [],
-        pausedTime: Number(origen.pausedTime) || 0,
+        pausedTime: (Number(origen.pausedTime) || 0) + pausaPendiente,
+        courtesy: normalizeCourtesy(origen.courtesy),
         blinkTriggered: Boolean(origen.blinkTriggered),
         forcedOff: Boolean(origen.forcedOff),
         forcedOffAt: Number(origen.forcedOffAt) || null,
-        toleranceFreeMs: Math.max(0, Number(origen.toleranceFreeMs) || 0),
-        offlineSince: origen.offlineSince || null
+        toleranceFreeMs: Math.max(0, Number(origen.toleranceFreeMs) || 0)
     };
 
     transitionOperationalState(destino, "session", "session-transfer-in");
@@ -2439,9 +2586,11 @@ function confirmarTransferencia() {
     destino.forcedOff = session.forcedOff;
     destino.forcedOffAt = session.forcedOffAt;
     destino.toleranceFreeMs = session.toleranceFreeMs;
-    destino.offlineSince = session.offlineSince;
+    destino.offlineSince = null;
+    destino.courtesy = session.courtesy;
 
     transitionOperationalState(origen, "available", "session-transfer-out");
+    origen.offlineSince = null;
     rememberDeviceStateLock(origen);
     rememberDeviceStateLock(destino);
 
@@ -2487,7 +2636,7 @@ function agregarControlExtra(id) {
 
 function abrirModalAgregarTiempo(id) {
     const dev = db.devices.find(d => d.id === id);
-    if (!dev) return;
+    if (!dev || dev.courtesy) return;
     enforceOperationalState(dev);
     if (getOperationalState(dev) !== "session") return toast("Sin renta activa", "Solo se puede agregar tiempo durante una renta.", "warning");
     if (getSessionMode(dev) !== "limited") return toast("Esta renta no tiene límite", "Solo las rentas con tiempo solicitado pueden ampliarse.", "warning");
@@ -2542,6 +2691,136 @@ function confirmarAgregarTiempo() {
     cerrarModalAgregarTiempo();
     render();
     toast("Tiempo agregado", `${dev.name}: nuevo límite ${dev.limit} min.`, "success");
+}
+
+// ===================================================================
+// 11C. PERMISOS SIN COBRO
+// Solo el propietario los autoriza: con un código de un solo uso o encendiendo la
+// consola desde su panel. Quedan en el historial con $0 y el nombre del empleado.
+// ===================================================================
+function startCourtesySession(dev, { id, minutes, who, via }) {
+    const mins = Math.min(720, Math.max(1, Math.round(Number(minutes) || 0)));
+    transitionOperationalState(dev, "session", "courtesy-start");
+    dev.start = Date.now();
+    dev.sessionId = makeSessionId(dev);
+    dev.sessionMode = "limited";
+    dev.limit = mins;
+    dev.courtesy = normalizeCourtesy({ id, minutes: mins, who, via });
+    dev.offlineSince = null;
+    dev.isOffline = false;
+    rememberDeviceStateLock(dev);
+    sendPowerCommand(dev, "on", { notifyFailure: true, retries: 1 });
+    addSystemEvent("Permiso", `${dev.name}: ${dev.courtesy.who} la usa ${mins} min sin cobro (${via === "codigo" ? "código" : "autorizado desde el panel"}).`, "info", false);
+    saveDB("courtesy-start");
+    render();
+    toast("Permiso activado", `${dev.name}: ${mins} min sin cobro para ${dev.courtesy.who}.`, "success", 6000);
+}
+
+function courtesyBlockReason(dev) {
+    if (!dev) return "La terminal ya no existe.";
+    if (getOperationalState(dev) === "session") return `${dev.name} está en uso.`;
+    if (getOperationalState(dev) === "maintenance") return `${dev.name} está en mantenimiento.`;
+    if (dev.isOffline) return `${dev.name} no responde.`;
+    return "";
+}
+
+function abrirModalPermiso(id) {
+    const dev = db.devices.find(d => d.id === id);
+    const reason = courtesyBlockReason(dev);
+    if (reason) return toast("No se puede usar", reason, "warning");
+    document.getElementById("permitDeviceId").value = id;
+    document.getElementById("permitDeviceLabel").textContent = dev.name;
+    document.getElementById("permitError").textContent = "";
+    const input = document.getElementById("permitCode");
+    input.value = "";
+    document.getElementById("permitModalOverlay").style.display = "flex";
+    input.focus();
+}
+
+function cerrarModalPermiso() {
+    document.getElementById("permitModalOverlay").style.display = "none";
+}
+
+async function confirmarPermiso() {
+    if (!debounceAction("permit-confirm", 900)) return;
+    const errorEl = document.getElementById("permitError");
+    const btn = document.getElementById("permitConfirmBtn");
+    const fail = text => { errorEl.textContent = text; };
+    const id = document.getElementById("permitDeviceId").value;
+    const code = document.getElementById("permitCode").value.replace(/\D/g, "");
+    if (code.length !== 6) return fail("Escribe los 6 números del código.");
+    if (!database || !cloudConnected) return fail("Sin Internet no se puede comprobar el código.");
+    const reason = courtesyBlockReason(db.devices.find(d => d.id === id));
+    if (reason) return fail(reason);
+
+    permitAttempts = permitAttempts.filter(t => Date.now() - t < 5 * 60000);
+    if (permitAttempts.length >= 5) return fail("Demasiados intentos. Espera 5 minutos.");
+
+    btn.disabled = true;
+    fail("");
+    try {
+        const cajero = currentRole || "Sistema";
+        const serverTime = Date.now() + serverTimeOffsetMs;
+        const tx = await database.ref(`${PERMITS_PATH}/${code}`).transaction(current => {
+            if (!current) return current;
+            if (current.usedAt || serverTime > Number(current.expiresAt)) return;
+            return { ...current, usedAt: serverTime, usedBy: cajero, deviceId: id };
+        }, undefined, false);
+        const permit = tx.snapshot?.val();
+        if (!tx.committed || !permit) {
+            permitAttempts.push(Date.now());
+            return fail(!permit ? "Ese código no existe." : (permit.usedAt ? "Ese código ya se usó." : "Ese código ya venció."));
+        }
+        const dev = db.devices.find(d => d.id === id);
+        const blocked = courtesyBlockReason(dev);
+        if (blocked) {
+            // La terminal cambió mientras se comprobaba: el código se devuelve.
+            await database.ref(`${PERMITS_PATH}/${code}`).update({ usedAt: null, usedBy: null, deviceId: null });
+            return fail(`${blocked} El código sigue sirviendo.`);
+        }
+        cerrarModalPermiso();
+        startCourtesySession(dev, { id: `codigo-${code}-${permit.createdAt}`, minutes: permit.minutes, who: permit.who, via: "codigo" });
+    } catch (error) {
+        console.warn("No se pudo comprobar el código:", error);
+        fail("No se pudo comprobar el código. Intenta de nuevo.");
+    } finally {
+        btn.disabled = false;
+    }
+}
+
+// Órdenes del propietario. Cada una se reclama con una transacción para que se
+// ejecute una sola vez, y caduca a los 90 s para no encender nada a destiempo.
+async function handleOwnerCommand(id, command) {
+    if (!command || command.status || handledCommands.has(id)) return;
+    if (!ownsInstanceLock || !initialCloudSnapshotResolved) {
+        setTimeout(() => database.ref(`${COMMANDS_PATH}/${id}`).once("value").then(s => handleOwnerCommand(id, s.val())).catch(() => {}), 2000);
+        return;
+    }
+    handledCommands.add(id);
+    const ref = database.ref(`${COMMANDS_PATH}/${id}`);
+    try {
+        const age = Date.now() + serverTimeOffsetMs - Number(command.createdAt);
+        if (!(age < COMMAND_TTL_MS)) return await ref.update({ status: "error", message: "La orden caducó antes de llegar al local." });
+        const tx = await ref.transaction(current => {
+            if (!current) return current;
+            if (current.status) return;
+            return { ...current, status: "running" };
+        }, undefined, false);
+        if (!tx.committed || !tx.snapshot?.val()) return;
+
+        const dev = db.devices.find(d => String(d.id) === String(command.deviceId));
+        let error = "";
+        if (command.type === "grant") {
+            error = courtesyBlockReason(dev);
+            if (!error) startCourtesySession(dev, { id: `panel-${id}`, minutes: command.minutes, who: command.who, via: "panel" });
+        } else if (command.type === "end") {
+            if (!dev?.courtesy) error = "Esa terminal ya no tiene un permiso activo.";
+            else cerrarSesionDispositivo(dev);
+        } else error = "Orden no reconocida. Actualiza el sistema de la Caja.";
+        await ref.update(error ? { status: "error", message: error } : { status: "done" });
+    } catch (error) {
+        console.warn("Orden del propietario no completada:", error);
+    }
 }
 
 // ===================================================================
@@ -3129,8 +3408,11 @@ function togglePromoInput(id) {
 function getDeviceStatus(dev) {
     const state = getOperationalState(dev);
     if (state === "session") {
-        if (dev.isOffline) return { text: "En pausa", cls: "offline" };
         const phase = getSessionView(dev).phase;
+        if (phase === "paused") return { text: "En pausa", cls: "offline" };
+        if (phase === "over" && !dev.forcedOff && getRawElapsedMs(dev) > LONG_SESSION_MS) return { text: "Revisar", cls: "time-up" };
+        if (phase === "over" && dev.stateReason === "closure-freeze") return { text: "Falta cobrar", cls: "time-up" };
+        if (phase === "ok" && dev.courtesy) return { text: "Permiso", cls: "active" };
         if (phase === "over") return { text: "Tiempo agotado", cls: "time-up" };
         if (phase === "tolerance") return { text: "Tolerancia", cls: "time-up" };
         if (phase === "warn") return { text: "Por terminar", cls: "warn" };
@@ -3176,13 +3458,14 @@ function getDayTotals() {
 function getDeviceDayTotal(dev) {
     const totals = getDayTotals();
     let total = (totals.byId.get(dev.id) || 0) + (totals.byName.get(dev.name) || 0);
-    if (getOperationalState(dev) === "session" && getSessionMode(dev) === "promo" && dev.type === "Xbox") {
+    if (getOperationalState(dev) === "session" && getSessionMode(dev) === "promo") {
         total += PROMO_TD_PRICE;
     }
     return total;
 }
 
 function getSessionEstimate(dev) {
+    if (dev.courtesy) return 0;
     return calcularCobroEfectivo(dev.type, dev.controls, getBillableMs(dev), getSessionMode(dev) === "promo", dev.limit, dev.extraControlLog);
 }
 
@@ -3327,7 +3610,7 @@ function getSessionView(dev) {
             } else {
                 Object.assign(view, {
                     label: "Tiempo agotado",
-                    main: clockText(limitMs),
+                    main: clockText(Math.min(raw, limitMs)),
                     sub: "Consola apagada · pendiente de cobro",
                     progress: 1,
                     phase: "over"
@@ -3343,9 +3626,16 @@ function getSessionView(dev) {
         } else {
             Object.assign(view, { label: "Tiempo jugado", main: clockText(raw), sub: `${started} · tiempo libre`, phase: "ok" });
         }
-        if (dev.isOffline) {
+        if (dev.isOffline && !dev.forcedOff) {
             view.phase = "paused";
             view.sub = "En pausa: la terminal no responde";
+        }
+        if (dev.forcedOff && dev.stateReason === "closure-freeze") {
+            Object.assign(view, { label: "Detenida al cerrar el local", main: clockText(getElapsedMs(dev)), progress: null, phase: "over",
+                sub: `Contó hasta las ${hourText(dev.forcedOffAt)} · falta cobrar` });
+        } else if (raw > LONG_SESSION_MS && !dev.forcedOff) {
+            view.phase = "over";
+            view.sub = "Más de 14 horas: revisa si quedó olvidada";
         }
         return view;
     }
@@ -3434,6 +3724,7 @@ function renderTimerBlock(dev, view, { showCost = true } = {}) {
     const chips = [];
     if (dev.type === "Xbox" && getOperationalState(dev) === "session") chips.push(`${controls} control${controls === 1 ? "" : "es"}`);
     if (getSessionMode(dev) === "promo" && getOperationalState(dev) === "session") chips.push("Promo TD");
+    if (dev.courtesy) chips.push(`Permiso · ${dev.courtesy.who}`);
     if (getSessionMode(dev) === "limited") chips.push(getRequestedTimeLabel(dev));
     return `
         <div class="session-panel">
@@ -3446,7 +3737,7 @@ function renderTimerBlock(dev, view, { showCost = true } = {}) {
             ${view.progress != null ? `<div class="time-bar"><span id="bar-${id}" style="width:${Math.min(100, view.progress * 100).toFixed(1)}%"></span></div>` : ""}
             ${showCost ? `
             <div class="cost-row">
-                <span class="cost-caption">Cobro estimado</span>
+                <span class="cost-caption">${dev.courtesy ? "Sin cobro" : "Cobro estimado"}</span>
                 <span class="cost-display" id="cost-${id}">${escapeHTML(formatMoney(getSessionEstimate(dev)))}</span>
             </div>` : ""}
         </div>`;
@@ -3492,37 +3783,39 @@ function render() {
                         <button type="button" class="quick-chip selected" data-quick="${id}" data-min="" onclick="elegirMinutos('${id}', 0)" ${dis}>Libre</button>
                     </div>
                     <input type="number" min="1" inputmode="numeric" id="input-time-${id}" placeholder="Otro tiempo en minutos" oninput="syncQuickChips('${id}')" ${dis}>
-                    ${dev.type === "Xbox" ? `
-                        <div class="row-inputs">
-                            <select id="select-ctrl-${id}" aria-label="Controles" ${dis}>
-                                <option value="1">1 control</option>
-                                <option value="2">2 controles</option>
-                                <option value="3">3 controles</option>
-                                <option value="4">4 controles</option>
-                            </select>
-                            <label class="toggle-row">
-                                <input type="checkbox" id="check-td-${id}" onchange="togglePromoInput('${id}'); syncQuickChips('${id}')" ${dis}>
-                                Promo Todo el Día
-                            </label>
-                        </div>` : ""}
+                    <div class="row-inputs">
+                        ${dev.type === "Xbox" ? `<select id="select-ctrl-${id}" aria-label="Controles" ${dis}>
+                            <option value="1">1 control</option>
+                            <option value="2">2 controles</option>
+                            <option value="3">3 controles</option>
+                            <option value="4">4 controles</option>
+                        </select>` : ""}
+                        <label class="toggle-row">
+                            <input type="checkbox" id="check-td-${id}" onchange="togglePromoInput('${id}'); syncQuickChips('${id}')" ${dis}>
+                            Promo Todo el Día
+                        </label>
+                    </div>
                     <button class="btn btn-primary btn-start" id="start-${id}" onclick="toggleSesion('${id}')" ${dis}>Iniciar tiempo libre</button>
-                    <button class="btn btn-ghost btn-compact btn-maint" onclick="iniciarActualizacion('${id}')" ${dis}>Poner en mantenimiento</button>
+                    <div class="action-row secondary-actions">
+                        <button class="btn btn-ghost btn-compact" onclick="abrirModalPermiso('${id}')">Usar permiso</button>
+                        <button class="btn btn-ghost btn-compact" onclick="iniciarActualizacion('${id}')">Mantenimiento</button>
+                    </div>
                 </div>`}`;
         } else if (state === "session") {
-            const canAddTime = getSessionMode(dev) === "limited" && !dev.forcedOff;
-            const canAddControl = Number(dev.controls || 1) < MAX_CONTROLS && !dev.forcedOff;
+            const canAddTime = getSessionMode(dev) === "limited" && !dev.forcedOff && !dev.courtesy;
+            const canAddControl = !dev.courtesy && Number(dev.controls || 1) < MAX_CONTROLS && !dev.forcedOff;
             body = `
                 ${renderTimerBlock(dev, view)}
                 ${offlineInfo}
                 <div class="control-group">
-                    <button class="btn btn-danger btn-charge" onclick="toggleSesion('${id}')">Cobrar y liberar</button>
+                    <button class="btn btn-danger btn-charge" onclick="toggleSesion('${id}')">${dev.courtesy ? "Terminar permiso" : "Cobrar y liberar"}</button>
                     <div class="action-row">
                         <button class="btn btn-secondary" onclick="abrirModalAgregarTiempo('${id}')" ${canAddTime ? "" : "disabled"}>+ Tiempo</button>
                         ${dev.type === "Xbox" ? `<button class="btn btn-secondary" onclick="agregarControlExtra('${id}')" ${canAddControl ? "" : "disabled"}>+ Control <small>${Number(dev.controls) || 1}/${MAX_CONTROLS}</small></button>` : ""}
                     </div>
                     <div class="action-row secondary-actions">
-                        <button class="btn btn-ghost btn-compact" onclick="abrirModalTransferencia('${id}')">Transferir</button>
-                        ${dev.limit && !dev.forcedOff ? `<button class="btn btn-ghost btn-compact" onclick="pasarALibre('${id}')">Quitar límite</button>` : ""}
+                        <button class="btn btn-ghost btn-compact" onclick="abrirModalTransferencia('${id}')" ${dev.forcedOff ? "disabled" : ""}>Transferir</button>
+                        ${dev.limit && !dev.forcedOff && !dev.courtesy ? `<button class="btn btn-ghost btn-compact" onclick="pasarALibre('${id}')">Quitar límite</button>` : ""}
                     </div>
                 </div>`;
         } else {
@@ -3564,7 +3857,7 @@ function ensureExpectedPowerState(dev) {
 // 17. RELOJES EN VIVO Y ESTADOS DE MANTENIMIENTO
 // ===================================================================
 function actualizarRelojesEnVivo() {
-    if (!currentRole || !db.devices) return;
+    if (!(currentRole || hadLogin) || !db.devices) return;
     let needsFullRender = false;
     let phaseChanged = false;
 
@@ -3626,7 +3919,7 @@ async function pingDevice(deviceSnapshot) {
         deviceFailStreak.delete(id);
         if (dev.isOffline) {
             dev.isOffline = false;
-            if (dev.running && dev.offlineSince) {
+            if (dev.running && dev.offlineSince && !dev.forcedOff) {
                 dev.pausedTime = (Number(dev.pausedTime) || 0) + (Date.now() - dev.offlineSince);
                 dev.offlineSince = null;
                 if (!dev.forcedOff) sendPowerCommand(dev, "on", { notifyFailure: false, retries: 1 });
@@ -3646,7 +3939,7 @@ async function pingDevice(deviceSnapshot) {
     if (streak.count < DEVICE_OFFLINE_FAILS || dev.isOffline) return;
 
     dev.isOffline = true;
-    if (dev.running) {
+    if (dev.running && !dev.forcedOff) {
         dev.offlineSince = streak.firstAt;   // la pausa cuenta desde el primer fallo
         rememberDeviceStateLock(dev);
     }
@@ -3693,18 +3986,23 @@ function runSystemClock() {
         const liveClock = document.getElementById("liveClock");
         if (liveClock) liveClock.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
-        if (currentRole && db.devices && db.devices.some(d => d.running || d.isUpdating)) {
+        checkClockJump();
+
+        // Los cortes siguen aunque el cajero cierre su sesión; antes se detenían.
+        if (db.devices && db.devices.some(d => d.running || d.isUpdating)) {
             db.devices.forEach(dev => {
-                if (!dev.running) return;
+                if (!dev.running || !(currentRole || hadLogin || dev.courtesy)) return;
 
                 manejarParpadeos(dev, getRawElapsedMs(dev) / 60000);
                 ensureExpectedPowerState(dev);
 
                 if (getSessionMode(dev) === "promo" && !dev.forcedOff) {
-                    const now = new Date();
-                    if (now.getHours() >= 20) {
+                    // Las 8:00 PM del día en que EMPEZÓ, no del día actual.
+                    const corte = new Date(Number(dev.start)).setHours(20, 0, 0, 0);
+                    if (Date.now() >= corte) {
+                        touchOperationalState(dev, "promo-td-cutoff");
                         dev.forcedOff = true;
-                        dev.forcedOffAt = Date.now();
+                        dev.forcedOffAt = Math.max(Number(dev.start), corte);
                         dev.blinkTriggered = true;
                         sendPowerCommand(dev, "off", { notifyFailure: true, retries: 1 });
                         playBeep();
@@ -3786,6 +4084,7 @@ function bootstrap() {
     startHeartbeat();
     startDeviceHeartbeat();
     runSystemClock();
+    setInterval(reconcileCloud, RECONCILE_INTERVAL_MS);
     registerServiceWorker();
 
     const pinInput = document.getElementById("loginPinInput");
@@ -3794,6 +4093,9 @@ function bootstrap() {
             if (event.key === "Enter") realizarLogin();
         });
     }
+    document.getElementById("permitCode")?.addEventListener("keydown", event => {
+        if (event.key === "Enter") confirmarPermiso();
+    });
 
     window.addEventListener("online", () => {
         renderSystemHealth();

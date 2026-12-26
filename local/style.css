@@ -2140,3 +2140,15 @@ tbody tr:hover {
     from { box-shadow: 0 0 0 1px rgba(255, 90, 103, 0.25), 0 0 0 rgba(255, 90, 103, 0); }
     to   { box-shadow: 0 0 0 3px rgba(255, 90, 103, 0.55), 0 0 28px rgba(255, 90, 103, 0.35); }
 }
+
+/* v2.8 · Permisos sin cobro (compartido local/web) */
+.permit-open-btn { margin-bottom: 14px; }
+.permit-card-btn { width: 100%; margin-top: auto; }
+.permit-times { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 8px; }
+#permitForm select { width: 100%; margin-bottom: 12px; }
+.permit-code, .permit-code-input { font-size: 34px !important; font-weight: 800; letter-spacing: 0.12em; text-align: center; font-variant-numeric: tabular-nums; }
+.permit-code { padding: 18px 0 4px; color: #b9f2c8; }
+.permit-code-note { text-align: center; color: var(--text-soft); font-size: 13px; }
+.permit-error { min-height: 20px; margin: 8px 0 0; color: #ff9ca5; font-size: 13px; }
+.permit-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid rgba(255,255,255,0.07); font-size: 13px; color: var(--text-soft); }
+.permit-row b { color: var(--text); margin-right: 6px; }
